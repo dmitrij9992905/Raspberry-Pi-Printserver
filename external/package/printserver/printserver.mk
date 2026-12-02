@@ -1,4 +1,4 @@
-PRINTSERVER_VERSION = 1.1
+PRINTSERVER_VERSION = 1.2
 PRINTSERVER_SITE = $(BR2_EXTERNAL_PRINTSERVER_PATH)/../web
 PRINTSERVER_SITE_METHOD = local
 PRINTSERVER_LICENSE = MIT
@@ -11,7 +11,7 @@ endef
 
 define PRINTSERVER_INSTALL_TARGET_CMDS
     mkdir -p $(TARGET_DIR)/oem/app
-    cp -a $(@D)/*.py $(@D)/static $(TARGET_DIR)/oem/app/
+    cp -a $(@D)/*.py $(@D)/static $(@D)/templates $(TARGET_DIR)/oem/app/
     $(INSTALL) -D -m 0755 $(@D)/gpio-reset $(TARGET_DIR)/usr/sbin/gpio-reset
 endef
 $(eval $(generic-package))

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ title }} · Pi Printserver</title><link rel="stylesheet" href="/static/style.css?v=1.2.0">
+<body data-page="{{ page }}" data-next="{{ next_page|default('') }}"><header><span class="mark">▤</span><div><h1>Pi Printserver</h1><p>Печать и сканирование · Raspberry Pi</p></div><button id="notificationsToggle" class="notifications-toggle" type="button" aria-controls="notificationsPanel" aria-expanded="false" aria-label="Центр уведомлений">🔔 <span class="notifications-label">Уведомления</span> <span id="notificationsCount" hidden>0</span></button><span id="status">pi-printserver.local</span></header>
+<div id="toastStack" class="toast-stack" aria-live="polite" aria-relevant="additions"></div>
+<aside id="notificationsPanel" class="notifications-panel" hidden aria-label="Центр уведомлений"><div class="sectionhead"><h2>Уведомления</h2><button id="notificationsClose" class="quiet" type="button" aria-label="Закрыть уведомления">Закрыть</button></div><div class="actions"><button id="notificationsRead" class="quiet" type="button">Прочитать все</button><button id="notificationsClear" class="quiet" type="button">Очистить</button></div><div id="notificationsList"></div></aside>
+<main>
+<nav class="top-nav" aria-label="Основные разделы">{% for path,label in [('print','Печать'),('scan','Сканирование'),('scans','Сканы'),('accounts','Учётные записи')] %}<a href="/{{ path }}" {% if page == path %}aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}<a href="/admin/overview" {% if page.startswith('admin-') %}aria-current="page"{% endif %}>Администрирование</a><button id="logout" class="quiet" type="button">Завершить сеанс</button></nav>
+<p id="sessionMode" class="hint">Гостевой сеанс этого компьютера</p>
+<aside id="updateMini" class="update-mini" hidden><a href="/admin/update">Обновление прошивки: <span id="updateMiniText"></span></a></aside>
+<div id="taskPanel" class="task-panel" hidden aria-live="polite"><span id="jobState"></span><a id="taskLink" href="/scan">Открыть задание</a></div>
+{% block content %}{% endblock %}
+<dialog id="scanViewer"><div class="sectionhead"><h2 id="viewerTitle">Просмотр скана</h2><button id="viewerClose" class="quiet" type="button">Закрыть</button></div><div id="viewerContent"></div><a id="viewerDownload" download>Скачать полный файл</a></dialog>
+</main><footer>USB · IPP / eSCL · Samba · A/B <span id="version"></span></footer><script src="/static/app.js?v=1.2.0"></script></body></html>

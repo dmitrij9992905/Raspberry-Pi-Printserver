@@ -1,10 +1,12 @@
 [Unit]
 Description=Confirm A/B slot after the system services pass checks
-After=nginx.service printserver-smb.service printserver-web.service ipp-usb.service
+After=nginx.service printserver-admin.service printserver-smb.service printserver-web.service ipp-usb.service avahi-daemon.service dropbear.service
+OnFailure=reboot.target
 [Service]
 Type=oneshot
 ExecStart=/usr/sbin/printserver-health
-TimeoutStartSec=120
+TimeoutStartSec=360
+SuccessExitStatus=143 SIGTERM
 Restart=no
 [Install]
 WantedBy=multi-user.target

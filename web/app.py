@@ -13,12 +13,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit, unquote
 
-from flask import Flask, abort, jsonify, request, send_file, session
+from flask import Flask, abort, jsonify, request, send_file, session, render_template, redirect
 from werkzeug.security import check_password_hash, generate_password_hash
 from scanner import Scanner, FORMATS, preview_resolution, settings
 from printing import Printer
 from admin_client import admin_call
 from guests import GuestStore
+from updates import boot_id, boot_status
 
 LOG = logging.getLogger(__name__)
 
@@ -92,6 +93,8 @@ def create_app(state=None):
 
     @app.before_request
     def protect():
+        if request.path in {'/health', '/api/system/status', '/api/update/status'}:
+            return
         session.permanent = True
         session.setdefault('device', secrets.token_urlsafe(24))
         record = guest_store.resolve(session['device'], policy(),
@@ -106,8 +109,17 @@ def create_app(state=None):
             if not token or not secrets.compare_digest(token, session.get('csrf', '')):
                 abort(403, 'CSRF token missing')
         admin = {'/api/root/password', '/api/reset', '/api/reboot', '/api/update', '/api/ipp'}
-        if (request.path in admin or (request.path.startswith('/api/admin/') and request.path != '/api/admin/login')) and not privileged():
-            abort(403, 'Для этого действия войдите как root')
+        if request.path in admin or (request.path.startswith('/api/admin/') and request.path != '/api/admin/login'):
+            if not privileged():
+                abort(403, 'Для этого действия войдите в администрирование')
+            try:
+                app.config['ADMIN_CALL']('check', token=session['admin_token'])
+            except RuntimeError as error:
+                session.pop('admin_token', None)
+                abort(403, str(error))
+        if request.method == 'POST' and request.path in {'/api/scan','/api/print','/api/ipp'}:
+            if app.config['ADMIN_CALL']('update_busy').get('busy'):
+                abort(409, 'Дождитесь завершения обновления прошивки')
         if request.path in {'/api/password', '/api/root/setup'} and not archived():
             abort(401, 'Войдите как printserver')
 
@@ -121,17 +133,50 @@ def create_app(state=None):
 
     @app.after_request
     def private_results(response):
-        if request.path.startswith('/api/'):
+        if request.path.startswith(('/api/', '/admin')):
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 
     @app.get('/')
     def index():
-        return app.send_static_file('index.html')
+        return redirect('/print')
+
+    pages = {'print':'Печать', 'scan':'Сканирование', 'scans':'Сканы', 'accounts':'Учётные записи'}
+    admin_pages = {'overview':'Состояние системы', 'sessions':'Сеансы', 'scans':'Все сканы',
+                   'update':'Обновление прошивки', 'security':'Доступ и пароли',
+                   'system':'Перезагрузка и сброс', 'ipp':'Команды IPP'}
+
+    @app.get('/<page>')
+    def page(page):
+        if page not in pages:
+            abort(404)
+        return render_template(page+'.html', page=page, title=pages[page])
+
+    @app.get('/admin')
+    def admin_index():
+        return redirect('/admin/overview')
+
+    @app.get('/admin/<section>')
+    def admin_page(section):
+        if section not in admin_pages:
+            abort(404)
+        if privileged():
+            try:
+                app.config['ADMIN_CALL']('check', token=session['admin_token'])
+                return render_template('admin/'+section+'.html', page='admin-'+section,
+                                       title=admin_pages[section], section=section, admin_pages=admin_pages)
+            except (OSError, RuntimeError):
+                session.pop('admin_token', None)
+        return render_template('admin/login.html', page='admin-login', title='Вход в администрирование', next_page='/admin/'+section)
 
     @app.get('/health')
     def health():
         return jsonify(ready=True)
+
+    @app.get('/api/system/status')
+    def system_status():
+        release = Path('/etc/printserver-release')
+        return jsonify(boot_id=boot_id(), version=release.read_text().strip() if release.exists() else 'development', validation=boot_status())
 
     @app.get('/api/bootstrap')
     def bootstrap():
@@ -209,6 +254,12 @@ def create_app(state=None):
         session['csrf'] = secrets.token_urlsafe(32)
         return jsonify(csrf=session['csrf'])
 
+    @app.post('/api/admin/logout')
+    def admin_logout():
+        app.config['ADMIN_CALL']('logout', token=session['admin_token'])
+        session.pop('admin_token', None); session.pop('admin_until', None)
+        return jsonify(ok=True)
+
     @app.post('/api/root/setup')
     def root_setup():
         app.config['ADMIN_CALL']('root_setup', password=password(minimum=12))
@@ -240,7 +291,8 @@ def create_app(state=None):
 
     @app.get('/api/admin/guests')
     def guests():
-        return jsonify(guest_ttl_seconds=policy(), sessions=guest_store.listing(policy()))
+        records = guest_store.listing(policy())
+        return jsonify(guest_ttl_seconds=policy(), sessions=records, active_count=len(records))
 
     @app.post('/api/admin/settings')
     def guest_settings():
@@ -336,6 +388,26 @@ def create_app(state=None):
     def scans():
         files = [p for p in app.config['SCANS'].iterdir() if p.is_file() and not p.is_symlink() and p.suffix in FORMATS.values() and allowed_file(p.name)]
         return jsonify([{'name': p.name, 'bytes': p.stat().st_size, 'preview': '-preview.' in p.name} for p in sorted(files, reverse=True)])
+
+    @app.get('/api/admin/scans')
+    def admin_scans():
+        index = manifest()
+        result = []
+        for path in app.config['SCANS'].iterdir():
+            if path.is_file() and not path.is_symlink() and path.suffix in FORMATS.values():
+                info = path.stat()
+                result.append({'name':path.name, 'bytes':info.st_size, 'modified':info.st_mtime,
+                               'created':index.get(path.name, {}).get('created', info.st_mtime),
+                               'type':path.suffix[1:].upper(), 'preview':'-preview.' in path.name})
+        return jsonify(files=sorted(result, key=lambda p:p['created'], reverse=True), count=len(result))
+
+    @app.get('/api/admin/scans/<name>')
+    def admin_download(name):
+        return send_file(scan_file(name), as_attachment=request.args.get('inline') != '1', download_name=name)
+
+    @app.delete('/api/admin/scans/<name>')
+    def admin_delete(name):
+        return delete(name)
 
     def scan_file(name):
         if Path(name).name != name or Path(name).suffix not in FORMATS.values():
@@ -458,9 +530,17 @@ def create_app(state=None):
         if not lock.acquire(False):
             abort(409, 'Устройство занято')
         file = state / 'update.raucb'
+        transaction = request.headers.get('X-Update-Id', '')
+        receipt = request.headers.get('X-Update-Token', '')
         uploaded = False
+        opened = False
         try:
+            status = app.config['ADMIN_CALL']('update_status', id=transaction, receipt=receipt)
+            if status.get('phase') != 'uploading' or status.get('size') != length:
+                abort(409, 'Подготовьте загрузку на странице обновления')
             count = 0
+            checked = time.monotonic()
+            opened = True
             with file.open('wb') as stream:
                 while True:
                     chunk = request.stream.read(65536)
@@ -470,24 +550,56 @@ def create_app(state=None):
                     if count > length:
                         abort(400, 'Неверный размер обновления')
                     stream.write(chunk)
+                    if time.monotonic() - checked >= 1:
+                        app.config['ADMIN_CALL']('update_progress', id=transaction, receipt=receipt, received=count)
+                        checked = time.monotonic()
                 stream.flush()
                 os.fsync(stream.fileno())
             if count != length:
                 abort(400, 'Загрузка обновления прервана')
+            app.config['ADMIN_CALL']('update_progress', id=transaction, receipt=receipt, received=count)
+            app.config['ADMIN_CALL']('update_start', id=transaction, receipt=receipt)
             uploaded = True
         except BaseException:
-            file.unlink(missing_ok=True)
+            if opened:
+                file.unlink(missing_ok=True)
+            if transaction and receipt:
+                try:
+                    app.config['ADMIN_CALL']('update_failed', id=transaction, receipt=receipt)
+                except (OSError, RuntimeError):
+                    pass
             raise
         finally:
-            if not uploaded:
-                lock.release()
-        token = session['admin_token']
-        def action():
-            try:
-                return app.config['ADMIN_CALL']('update', token=token)
-            finally:
-                file.unlink(missing_ok=True)
-        return submit('update', action, already_locked=True)
+            lock.release()
+        return jsonify(id=transaction, started=True), 202
+
+    @app.post('/api/admin/update/prepare')
+    def prepare_update():
+        if lock.locked():
+            abort(409, 'Дождитесь завершения задания')
+        size = (request.get_json() or {}).get('size')
+        if type(size) is not int or size <= 0 or size*2 > shutil.disk_usage(state).free - 64 * 1024**2:
+            abort(400, 'Недостаточно места для загрузки и проверки обновления')
+        return jsonify(app.config['ADMIN_CALL']('update_prepare', token=session['admin_token'], size=size))
+
+    @app.get('/api/admin/update/current')
+    def current_update():
+        return jsonify(app.config['ADMIN_CALL']('update_current', token=session['admin_token']))
+
+    @app.get('/api/update/status')
+    def update_status():
+        transaction = request.headers.get('X-Update-Id', '')
+        receipt = request.headers.get('X-Update-Token', '')
+        if len(transaction) != 32 or not 20 <= len(receipt) <= 128:
+            abort(403, 'Нет идентификатора обновления')
+        try:
+            return jsonify(app.config['ADMIN_CALL']('update_status', id=transaction, receipt=receipt))
+        except OSError:
+            abort(503, 'Служба управления запускается. Ожидайте восстановления связи.')
+        except RuntimeError as error:
+            if 'Недействительный идентификатор' in str(error):
+                abort(403, str(error))
+            abort(503, 'Статус обновления временно недоступен. Проверка продолжится.')
 
     return app
 

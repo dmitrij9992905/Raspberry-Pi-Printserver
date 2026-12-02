@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from updates import UpdateManager
 
 SOCKET = Path('/run/printserver-admin/control.sock')
 UPLOAD = Path('/userdata/var/lib/printserver/update.raucb')
@@ -52,6 +53,7 @@ class Broker:
         self.auth_lock = threading.Lock()
         self.password_lock = threading.Lock()
         self.last_auth = 0
+        self.updates = UpdateManager(PRIVATE, UPLOAD)
 
     def authorize(self, token):
         if not isinstance(token, str) or self.tokens.get(token, 0) <= time.monotonic():
@@ -74,6 +76,18 @@ class Broker:
 
     def dispatch(self, request):
         operation = request.get('operation')
+        if operation == 'update_status':
+            return self.updates.status(request.get('id'), request.get('receipt'))
+        if operation == 'update_busy':
+            return {'busy': self.updates.busy()}
+        if operation == 'update_progress':
+            self.updates.received(request.get('id'), request.get('receipt'), request.get('received'))
+            return {}
+        if operation == 'update_failed':
+            self.updates.fail_upload(request.get('id'), request.get('receipt'))
+            return {}
+        if operation == 'update_start':
+            return self.updates.begin(request.get('id'), request.get('receipt'))
         if operation == 'state':
             return {'root_setup_required': root_setup_required()}
         if operation == 'policy':
@@ -107,6 +121,10 @@ class Broker:
                 self.set_password('root', request.get('password'))
             return {}
         self.authorize(request.get('token'))
+        if operation == 'update_current':
+            return self.updates.current()
+        if operation == 'update_prepare':
+            return self.updates.prepare(request.get('size'))
         if operation == 'check':
             return {}
         if operation == 'set_policy':
@@ -127,36 +145,14 @@ class Broker:
             with self.password_lock:
                 self.set_password('root', request.get('password'))
             return {}
+        if operation in {'reboot', 'reset'} and self.updates.busy():
+            raise ValueError('Дождитесь завершения обновления')
         if operation == 'reboot':
             subprocess.run(['systemctl', '--no-block', 'reboot'], check=True, timeout=10)
             return {}
         if operation == 'reset':
             subprocess.run(['/usr/sbin/printserver-reset'], check=True, timeout=30)
             return {}
-        if operation == 'update':
-            # Copy an untrusted upload into a root-owned directory before RAUC
-            # verifies it. Never follow a symlink or write a user-selected path.
-            PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-            source_fd = os.open(UPLOAD, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            name = PRIVATE / (secrets.token_hex(16) + '.raucb')
-            try:
-                with os.fdopen(source_fd, 'rb') as source:
-                    info = os.fstat(source.fileno())
-                    if not stat.S_ISREG(info.st_mode) or info.st_size > 3 * 1024**3:
-                        raise ValueError('Неверный файл обновления')
-                    with name.open('xb') as dest:
-                        remaining = info.st_size
-                        while remaining:
-                            data = source.read(min(65536, remaining))
-                            if not data:
-                                raise ValueError('Неполный файл обновления')
-                            dest.write(data); remaining -= len(data)
-                with (PRIVATE/'update.log').open('wb') as log:
-                    subprocess.run(['rauc', 'info', str(name)], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180)
-                    subprocess.run(['rauc', 'install', str(name)], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=3600)
-            finally:
-                name.unlink(missing_ok=True)
-            return {'installed': True, 'reboot_required': True}
         raise ValueError('Неизвестная операция')
 
 
@@ -167,6 +163,7 @@ def serve():
     if not root_locked():
         mark_root_configured()
     broker = Broker()
+    broker.updates.recover()
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             try:

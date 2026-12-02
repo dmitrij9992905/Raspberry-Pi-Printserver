@@ -17,7 +17,7 @@ done
 install -D -m 0644 "$cert" "$target/etc/rauc/ca.cert.pem"
 mkdir -p "$target/oem" "$target/userdata" "$target/boot" "$target/credentials" "$target/run" "$target/root" "$target/home"
 cp -a "$project/oem/." "$target/oem/"
-printf '%s\n' "${RAUC_VERSION:-1.1.0}" > "$target/etc/printserver-release"
+printf '%s\n' "${RAUC_VERSION:-1.2.0}" > "$target/etc/printserver-release"
 cp "$target/etc/printserver-release" "$target/oem/release"
 /bin/date -u +%s > "$target/etc/printserver-build-epoch"
 # Kernel, DTB and initramfs are packaged in separate boot_a/boot_b images.

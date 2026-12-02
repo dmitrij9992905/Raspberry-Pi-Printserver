@@ -7,7 +7,7 @@ export PATH
 ./scripts/ensure-keys.sh
 key=${RAUC_KEY:-$project/keys/dev.key.pem}
 cert=${RAUC_CERT:-$project/keys/dev.cert.pem}
-version=${RAUC_VERSION:-1.1.0}
+version=${RAUC_VERSION:-1.2.0}
 case "$version" in ''|*[!A-Za-z0-9._+-]*) echo "Invalid RAUC_VERSION" >&2; exit 1 ;; esac
 images=$project/output/images
 # Start with an empty directory so unrelated provisioning files cannot enter

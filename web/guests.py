@@ -29,8 +29,8 @@ class GuestStore:
                 record = {'id': seed or secrets.token_urlsafe(24), 'created': now,
                           'last_seen': now, 'name': platform, 'address': address, 'role': role}
                 self.devices[device] = record
-            if ttl and now - record['created'] >= ttl:
-                record.update(id=secrets.token_urlsafe(24), created=now)
+            if record.get('ended') or (ttl and now - record['created'] >= ttl):
+                record.update(id=secrets.token_urlsafe(24), created=now, last_seen=now, ended=False)
                 changed = True
             if now - record['last_seen'] >= 60 or record.get('role') != role or record.get('address') != address:
                 record.update(last_seen=now, address=address, role=role)
@@ -42,8 +42,8 @@ class GuestStore:
     def end(self, session_id):
         with self.lock:
             for record in self.devices.values():
-                if record['id'] == session_id:
-                    record.update(id=secrets.token_urlsafe(24), created=time.time())
+                if record['id'] == session_id and not record.get('ended'):
+                    record.update(ended=True)
                     self.save()
                     return True
         return False
@@ -59,4 +59,5 @@ class GuestStore:
         with self.lock:
             return [dict(record, expires=record['created'] + ttl if ttl else None)
                     for record in sorted(self.devices.values(), key=lambda r:r['last_seen'], reverse=True)
-                    if record.get('role', 'guest') == 'guest']
+                    if record.get('role', 'guest') == 'guest' and not record.get('ended')
+                    and (not ttl or record['created'] + ttl > time.time())]

@@ -1,27 +1,60 @@
 #!/bin/sh
 set -eu
+health_file=${PRINTSERVER_BOOT_STATUS:-/run/printserver-boot.json}
+boot_id=$(cat /proc/sys/kernel/random/boot_id)
+release=$(tr -cd 'A-Za-z0-9._+-' < /etc/printserver-release 2>/dev/null || true)
+units='nginx.service printserver-admin.service printserver-web.service ipp-usb.service avahi-daemon.service printserver-smb.service dropbear.service'
+now() { cut -d. -f1 /proc/uptime; }
+report() {
+    printf '{"boot_id":"%s","version":"%s","state":"%s","remaining":%s}\n' "$boot_id" "$release" "$1" "$2" > "$health_file.tmp"
+    chmod 0644 "$health_file.tmp"
+    mv "$health_file.tmp" "$health_file"
+}
 services_ready() {
-    for unit in nginx.service printserver-web.service ipp-usb.service avahi-daemon.service printserver-smb.service dropbear.service; do
+    for unit in $units; do
         systemctl is-active --quiet "$unit" || return 1
     done
-    # Restart=always can briefly report active while a daemon rejects config.
-    # Require its control socket to respond; a connected printer is optional.
-    # This ipp-usb version exits successfully even when its socket is absent.
+    # ipp-usb 0.9.34 also exits zero when its socket is absent.
+    # The service timeout bounds a stuck probe; no optional BusyBox applet is needed.
     status=$(ipp-usb -path-ctrl-sock /var/lib/printserver-ipp-usb/control status 2>/dev/null) || return 1
     printf '%s\n' "$status" | grep -q '^ipp-usb daemon: running$' || return 1
 }
-for _attempt in $(seq 1 30); do
-    if mountpoint -q /userdata && mountpoint -q /oem &&
-       mountpoint -q /boot && mountpoint -q /credentials &&
-       cmp -s /etc/printserver-release /oem/release &&
-       cmp -s /etc/printserver-release /boot/release &&
-       services_ready &&
-       wget -q -O /dev/null http://127.0.0.1/health; then
-        rauc status mark-good
-        exit 0
+slot_ready() {
+    mountpoint -q /userdata && mountpoint -q /oem &&
+    mountpoint -q /boot && mountpoint -q /credentials &&
+    cmp -s /etc/printserver-release /oem/release &&
+    cmp -s /etc/printserver-release /boot/release &&
+    services_ready && wget -T 5 -q -O /dev/null http://127.0.0.1/health
+}
+started=$(now)
+ready_since=0
+previous_invocation=''
+report waiting 60
+while [ "$(($(now) - started))" -lt 300 ]; do
+    if slot_ready; then
+        # Fixed service names intentionally expand to separate arguments.
+        # shellcheck disable=SC2086
+        invocation=$(systemctl show $units -p InvocationID --value)
+        current=$(now)
+        if [ "$ready_since" -eq 0 ] || [ "$invocation" != "$previous_invocation" ]; then
+            ready_since=$current
+            previous_invocation=$invocation
+        fi
+        elapsed=$((current - ready_since))
+        if [ "$elapsed" -ge 60 ]; then
+            if rauc status mark-good; then
+                report confirmed 0
+                exit 0
+            fi
+            break
+        fi
+        report stabilizing "$((60 - elapsed))"
+    else
+        ready_since=0
+        report waiting 60
     fi
     sleep 3
 done
-# Do not mark the slot good if OEM or required services failed.
+report failed 0
 systemctl --no-block reboot
 exit 1

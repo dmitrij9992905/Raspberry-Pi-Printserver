@@ -187,3 +187,45 @@ def test_guest_is_persistent_and_admin_can_end_its_access(web):
     assert a.post('/api/admin/settings',json={'guest_ttl_seconds':0},headers=ha).status_code==403
     assert admin.post('/api/admin/guests/'+first+'/end',json={},headers=headers).status_code==200
     assert a.get('/api/bootstrap').json['guest_session']!=first
+
+
+def test_admin_explorer_requires_root_and_includes_legacy_files(web):
+    app,client,headers=web
+    (app.config['SCANS']/'old-full-scan.pdf').write_bytes(b'%PDF-test')
+    (app.config['SCANS']/'link.pdf').symlink_to('/etc/passwd')
+    assert client.get('/api/admin/scans').status_code==403
+    anon,_=guest(app)
+    assert anon.get('/api/admin/scans/old-full-scan.pdf').status_code==403
+    result=client.post('/api/admin/login',json={'password':'separate-root-password'},headers=headers)
+    headers={'X-CSRF-Token':result.json['csrf']}
+    data=client.get('/api/admin/scans').json
+    assert data['count']==1 and data['files'][0]['type']=='PDF'
+    assert client.get('/api/admin/scans/old-full-scan.pdf').data==b'%PDF-test'
+    assert client.get('/api/admin/scans/link.pdf').status_code==404
+    assert client.post('/api/admin/logout',json={},headers=headers).status_code==200
+    assert client.get('/api/admin/scans').status_code==403
+
+
+def test_upload_reservation_progress_and_background_start(web):
+    app,client,headers=web;old=app.config['ADMIN_CALL'];ticket={'id':'a'*32,'receipt':'r'*43,'size':6};progress=[];started=[]
+    def call(op,**fields):
+        if op=='update_prepare':return ticket
+        if op=='update_status':
+            if fields.get('receipt')!=ticket['receipt']:raise RuntimeError('invalid receipt')
+            return {'phase':'uploading','size':6}
+        if op=='update_progress':progress.append(fields['received']);return {}
+        if op=='update_start':
+            started.append((app.config['STATE']/'update.raucb').read_bytes());return {'started':True}
+        return old(op,**fields)
+    app.config['ADMIN_CALL']=call
+    assert client.post('/api/admin/update/prepare',json={'size':6},headers=headers).status_code==403
+    result=client.post('/api/admin/login',json={'password':'separate-root-password'},headers=headers)
+    headers={'X-CSRF-Token':result.json['csrf']}
+    assert client.post('/api/admin/update/prepare',json={'size':6},headers=headers).json==ticket
+    tracking={'X-Update-Id':ticket['id'],'X-Update-Token':ticket['receipt']}
+    response=client.post('/api/update',data=b'bundle',headers={**headers,**tracking,'Content-Type':'application/octet-stream'})
+    assert response.status_code==202 and started==[b'bundle'] and progress==[6]
+    anon,_=guest(app)
+    assert anon.get('/api/update/status').status_code==403
+    assert anon.get('/api/update/status',headers=tracking).status_code==200
+    assert anon.get('/api/update/status',headers={**tracking,'X-Update-Token':'wrong-receipt-'+'r'*32}).status_code!=200
