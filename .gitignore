@@ -1,0 +1,9 @@
+/sources/
+/output/
+/dl/
+/ccache/
+/keys/*
+!/keys/.gitkeep
+__pycache__/
+*.pyc
+*.log

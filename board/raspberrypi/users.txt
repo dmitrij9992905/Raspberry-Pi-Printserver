@@ -1,0 +1,2 @@
+scans 1000 scans 1000 * /nonexistent /bin/false - Scan archive user
+printserver 1001 printserver 1001 * /home/printserver /bin/sh - Printserver user

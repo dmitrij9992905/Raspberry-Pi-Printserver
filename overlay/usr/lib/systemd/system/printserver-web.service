@@ -1,0 +1,23 @@
+[Unit]
+Description=Pi Printserver web application (OEM slot)
+After=ipp-usb.service printserver-admin.service
+Requires=printserver-admin.service
+RequiresMountsFor=/oem /userdata
+[Service]
+User=printserver
+Group=printserver
+RuntimeDirectory=printserver
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/userdata /run/printserver
+RestrictSUIDSGID=yes
+ExecStart=/usr/sbin/printserver-web
+WorkingDirectory=/oem/app
+Environment=HOME=/userdata/home/printserver
+Environment=TMPDIR=/userdata/var/cache/printserver
+UMask=0027
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target

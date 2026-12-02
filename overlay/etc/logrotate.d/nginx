@@ -1,0 +1,11 @@
+/var/log/printserver-nginx/*.log {
+    size 1M
+    rotate 3
+    missingok
+    notifempty
+    compress
+    sharedscripts
+    postrotate
+        test ! -f /run/nginx/nginx.pid || kill -USR1 $(cat /run/nginx/nginx.pid)
+    endscript
+}

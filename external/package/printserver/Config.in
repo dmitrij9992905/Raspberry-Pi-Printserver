@@ -1,0 +1,6 @@
+config BR2_PACKAGE_PRINTSERVER
+    bool "Pi printserver application"
+    select BR2_PACKAGE_PYTHON3
+    select BR2_PACKAGE_PYTHON3_PYEXPAT
+    select BR2_PACKAGE_PYTHON_FLASK
+    select BR2_PACKAGE_PYTHON_GUNICORN

@@ -1,0 +1,131 @@
+#!/bin/sh
+set -eu
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+rescue() {
+    echo "INITRAMFS FAILURE: $*; preserving data and trying boot fallback."
+    sleep 5
+    reboot -f
+    exec sh
+}
+trap 'rescue "command failed"' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /run
+mount -t tmpfs -o size=64m tmpfs /run
+# Feed the inherited hardware watchdog during slow first-boot filesystem work.
+watchdog -F -t 5 -T 15 /dev/watchdog &
+wdpid=$!
+# GPIO runs before touching userdata. Failure never triggers erasure.
+reset=0
+if gpio-reset; then reset=1; else
+    rc=$?
+    [ "$rc" = 1 ] || echo "GPIO unavailable; hardware reset skipped"
+fi
+rootdev=
+slot=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in root=*) rootdev=${arg#root=} ;; rauc.slot=*) slot=${arg#rauc.slot=} ;; esac
+done
+case "$slot:$rootdev" in
+    A:/dev/mmcblk0p2) oem=/dev/mmcblk0p5; bootdev=/dev/mmcblk0p7 ;;
+    B:/dev/mmcblk0p3) oem=/dev/mmcblk0p6; bootdev=/dev/mmcblk0p8 ;;
+    *) rescue "unexpected root/RAUC slot" ;;
+esac
+n=0
+while [ ! -b /dev/mmcblk0p10 ]; do
+    n=$((n + 1)); [ "$n" -lt 100 ] || rescue "SD card partitions unavailable"
+    sleep 0.1
+done
+# Fixed labels + sizes identify the intended disk before any write.
+# Only inspect active slot filesystems: an interrupted OTA may leave the
+# inactive slot intentionally incomplete. It must not prevent fallback.
+case "$slot" in
+    A) rootlabel=rootfs_a; oemlabel=oem_a; bootlabel=boot_a ;;
+    B) rootlabel=rootfs_b; oemlabel=oem_b; bootlabel=boot_b ;;
+esac
+[ "$(blkid -s LABEL -o value "$rootdev")" = "$rootlabel" ] || rescue "active rootfs label"
+[ "$(blkid -s LABEL -o value "$oem")" = "$oemlabel" ] || rescue "active OEM label"
+[ "$(blkid -s LABEL -o value "$bootdev")" = "$bootlabel" ] || rescue "active boot label"
+[ "$(blkid -s LABEL -o value /dev/mmcblk0p9)" = credentials ] || rescue "credentials label"
+if [ "$reset" = 0 ]; then
+    [ "$(blkid -s LABEL -o value /dev/mmcblk0p10)" = userdata ] || rescue "userdata label"
+fi
+[ "$(blockdev --getsize64 /dev/mmcblk0p2)" = 2147483648 ] || rescue "rootfs A size"
+[ "$(blockdev --getsize64 /dev/mmcblk0p3)" = 2147483648 ] || rescue "rootfs B size"
+[ "$(blockdev --getsize64 /dev/mmcblk0p5)" = 536870912 ] || rescue "OEM A size"
+[ "$(blockdev --getsize64 /dev/mmcblk0p6)" = 536870912 ] || rescue "OEM B size"
+[ "$(blockdev --getsize64 /dev/mmcblk0p7)" = 67108864 ] || rescue "boot A size"
+[ "$(blockdev --getsize64 /dev/mmcblk0p8)" = 67108864 ] || rescue "boot B size"
+[ "$(blockdev --getsize64 /dev/mmcblk0p9)" = 16777216 ] || rescue "credentials size"
+# Resize only while all partitions are unmounted; both steps are retryable.
+# The extended container must grow before its last logical partition.
+/usr/sbin/grow-userdata /dev/mmcblk0
+checkfs() {
+    rc=0
+    e2fsck -p "$1" || rc=$?
+    [ "$rc" -le 1 ] || rescue "filesystem check $1 returned $rc"
+}
+if [ "$reset" = 1 ]; then
+    mkfs.ext4 -F -L userdata -m 0 -O ^64bit,^metadata_csum,^orphan_file /dev/mmcblk0p10
+else
+    checkfs /dev/mmcblk0p10
+    resize2fs /dev/mmcblk0p10
+fi
+mount -t ext4 -o noatime,nodev,nosuid /dev/mmcblk0p10 /userdata
+if [ -f /userdata/.factory-reset ]; then
+    [ "$(cat /userdata/.factory-reset)" = erase-userdata-v1 ] || rescue "invalid reset request"
+    reset=1
+fi
+if [ "$reset" = 1 ]; then
+    umount /userdata
+    # Restart interrupted reset safely: valid ext4 label is established by mke2fs.
+    mkfs.ext4 -F -L userdata -m 0 -O ^64bit,^metadata_csum,^orphan_file /dev/mmcblk0p10
+    mount -t ext4 -o noatime,nodev,nosuid /dev/mmcblk0p10 /userdata
+fi
+checkfs "$rootdev"
+mount -t ext4 -o rw,noatime "$rootdev" /newroot
+checkfs "$oem"
+mount -t ext4 -o ro,noatime "$oem" /newroot/oem
+mount -t ext4 -o ro,noload,noatime,nodev,nosuid,noexec "$bootdev" /newroot/boot
+# No fsck, journal replay, seeding or reset writes to external credentials.
+mount -t ext4 -o ro,noload,noatime,nodev,nosuid,noexec /dev/mmcblk0p9 /newroot/credentials
+# Pi 1 has no RTC. Seed a sane lower clock bound before certificate checks.
+build_epoch=$(cat /newroot/etc/printserver-build-epoch)
+case "$build_epoch" in ''|*[!0-9]*) rescue "invalid build timestamp" ;; esac
+if [ "$(date -u +%s)" -lt "$build_epoch" ]; then date -u -s "@$build_epoch"; fi
+# All automatic state lives in userdata. Defaults remain slot-local.
+for dir in var home root; do
+    mkdir -p "/userdata/$dir" "/newroot/$dir"
+    if [ ! -e "/userdata/$dir/.seeded" ]; then
+        cp -a "/newroot/$dir/." "/userdata/$dir/"
+        touch "/userdata/$dir/.seeded"
+    fi
+    mount --bind "/userdata/$dir" "/newroot/$dir"
+done
+# All changed /etc files, including shadow, host keys and network settings,
+# persist in userdata. Unmodified defaults still come from the selected slot.
+mkdir -p /userdata/etc/upper /userdata/etc/work
+mount -t overlay overlay -o lowerdir=/newroot/etc,upperdir=/userdata/etc/upper,workdir=/userdata/etc/work /newroot/etc
+if [ ! -s /newroot/etc/machine-id ]; then
+    tr -d '-' < /proc/sys/kernel/random/uuid > /newroot/etc/machine-id
+fi
+mkdir -p /userdata/scans /userdata/var/lib/printserver /userdata/var/lib/rauc \
+    /userdata/var/lib/samba/private /userdata/var/log/nginx \
+    /userdata/var/cache/nginx/client /userdata/var/cache/nginx/proxy \
+    /userdata/var/ipp-usb /userdata/var/log/ipp-usb
+chmod 0700 /userdata/root /userdata/var/lib/printserver
+chmod 0755 /userdata/scans
+# /var/run, /var/lock must point into volatile /run, not /tmp.
+rm -f /userdata/var/run /userdata/var/lock
+ln -s /run /userdata/var/run
+ln -s /run/lock /userdata/var/lock
+mkdir -p /run/lock /run/samba /run/dbus
+mount --move /userdata /newroot/userdata
+mount --move /run /newroot/run
+mount --move /dev /newroot/dev
+mount --move /sys /newroot/sys
+mount --move /proc /newroot/proc
+kill "$wdpid" || true
+trap - EXIT
+exec switch_root /newroot /sbin/init

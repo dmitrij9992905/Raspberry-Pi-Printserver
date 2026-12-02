@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Validate target ELF links and the OEM separation without executing ARM code."""
+import sys
+from pathlib import Path
+from elfdeps import dependencies, resolve
+
+root, host=map(Path,sys.argv[1:])
+readelf=next((host/'bin').glob('*-readelf'))
+for name in ['/usr/sbin/smbd','/usr/bin/smbpasswd','/usr/sbin/dropbear','/usr/sbin/ipp-usb','/usr/sbin/nginx','/usr/bin/rauc','/usr/bin/kmod','/usr/bin/gs','/usr/bin/htop','/usr/lib/systemd/systemd']:
+    queue=[name];seen=set();known={}
+    while queue:
+        item=queue.pop()
+        if item in seen: continue
+        seen.add(item)
+        assert resolve(root,item).is_file(), item
+        for dep in dependencies(root,item,readelf,known):
+            assert not dep.startswith('/oem/'),f'OS service {name} requires OEM: {dep}'
+            known[Path(dep).name]=dep
+            queue.append(dep)
+    if name == '/usr/bin/kmod':
+        assert any(lib.startswith('liblzma.so') for lib in known), 'modprobe lacks XZ support'
+for order in (root/'lib/modules').glob('*/modules.order'):
+    if order.stat().st_size:
+        index = order.with_name('modules.dep')
+        assert index.is_file() and '.ko.xz:' in index.read_text(), 'depmod did not index compressed modules'
+assert (root/'oem/app/app.py').is_file()
+assert (root/'oem/usr/bin/python3').exists()
+assert not (root/'usr/bin/python3').exists(), 'Python runtime must be in OEM'
+print('Verified: OS services resolve their ELF dependencies independently of OEM Python')

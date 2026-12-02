@@ -1,0 +1,8 @@
+[Match]
+Name=eth0
+[Network]
+DHCP=yes
+MulticastDNS=no
+LLMNR=no
+[DHCPv4]
+UseHostname=no

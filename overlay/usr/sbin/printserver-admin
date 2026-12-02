@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+export PYTHONHOME=/oem/usr
+export PYTHONPATH=/oem/app
+export LD_LIBRARY_PATH=/oem/lib:/oem/usr/lib
+export PYTHONDONTWRITEBYTECODE=1
+exec /oem/usr/bin/python3 -m privileged "$@"

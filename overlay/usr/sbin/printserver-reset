@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+# Only requests erasure. Initramfs performs it offline on the next boot.
+mountpoint -q /userdata
+umask 077
+printf 'erase-userdata-v1\n' > /userdata/.factory-reset
+sync
+exec systemctl --no-block reboot

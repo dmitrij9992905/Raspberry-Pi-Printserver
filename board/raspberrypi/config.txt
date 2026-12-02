@@ -1,0 +1,8 @@
+# Raspberry Pi 1 B+ (BCM2835, ARMv6). Firmware remains in the shared FAT.
+kernel=u-boot.bin
+device_tree=bcm2708-rpi-b-plus.dtb
+enable_uart=1
+gpu_mem=32
+disable_splash=1
+disable_overscan=1
+# No w1-gpio overlay: GPIO4 is the factory-reset button.

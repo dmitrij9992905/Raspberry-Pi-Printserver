@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+services_ready() {
+    for unit in nginx.service printserver-web.service ipp-usb.service avahi-daemon.service printserver-smb.service dropbear.service; do
+        systemctl is-active --quiet "$unit" || return 1
+    done
+    # Restart=always can briefly report active while a daemon rejects config.
+    # Require its control socket to respond; a connected printer is optional.
+    # This ipp-usb version exits successfully even when its socket is absent.
+    status=$(ipp-usb -path-ctrl-sock /var/lib/printserver-ipp-usb/control status 2>/dev/null) || return 1
+    printf '%s\n' "$status" | grep -q '^ipp-usb daemon: running$' || return 1
+}
+for _attempt in $(seq 1 30); do
+    if mountpoint -q /userdata && mountpoint -q /oem &&
+       mountpoint -q /boot && mountpoint -q /credentials &&
+       cmp -s /etc/printserver-release /oem/release &&
+       cmp -s /etc/printserver-release /boot/release &&
+       services_ready &&
+       wget -q -O /dev/null http://127.0.0.1/health; then
+        rauc status mark-good
+        exit 0
+    fi
+    sleep 3
+done
+# Do not mark the slot good if OEM or required services failed.
+systemctl --no-block reboot
+exit 1

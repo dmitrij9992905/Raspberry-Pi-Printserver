@@ -1,0 +1,15 @@
+Use the configured control socket after processing command-line overrides.
+The address was initialized before parseArgv, leaving status and the listener
+on the default root-owned path when a service-specific path was requested.
+
+--- a/main.go
++++ b/main.go
+@@ -207,6 +207,8 @@
+ 		params.Background = false
+ 	}
+ 
++	CtrlsockAddr.Name = PathControlSocket
++
+ 	return
+ }
+ 

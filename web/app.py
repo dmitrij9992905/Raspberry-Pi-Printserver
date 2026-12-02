@@ -1,0 +1,495 @@
+"""Single-worker web application, with streamed scans and signed RAUC uploads."""
+import fcntl
+import json
+import logging
+import os
+import secrets
+import shutil
+import threading
+import time
+import uuid
+from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlsplit, unquote
+
+from flask import Flask, abort, jsonify, request, send_file, session
+from werkzeug.security import check_password_hash, generate_password_hash
+from scanner import Scanner, FORMATS, preview_resolution, settings
+from printing import Printer
+from admin_client import admin_call
+from guests import GuestStore
+
+LOG = logging.getLogger(__name__)
+
+
+def atomic_json(path, data):
+    tmp = path.with_suffix('.' + uuid.uuid4().hex + '.tmp')
+    with open(tmp, 'w') as stream:
+        json.dump(data, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    tmp.replace(path)
+
+
+def create_app(state=None):
+    state = Path(state or os.environ.get('PRINTSERVER_STATE', '/userdata/var/lib/printserver'))
+    state.mkdir(parents=True, exist_ok=True)
+    secret_file = state / 'secret'
+    try:
+        fd = os.open(secret_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(secrets.token_bytes(32))
+    except FileExistsError:
+        pass
+    app = Flask(__name__, static_folder='static')
+    app.secret_key = secret_file.read_bytes()
+    app.config.update(PERMANENT_SESSION_LIFETIME=timedelta(days=3650), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Strict', MAX_CONTENT_LENGTH=3 * 1024**3)
+    app.config['STATE'] = state
+    app.config['SCANS'] = Path(os.environ.get('PRINTSERVER_SCANS', '/userdata/scans'))
+    app.config['SCANNER'] = Scanner()
+    app.config['PRINTER'] = Printer()
+    app.config['ADMIN_CALL'] = admin_call
+    app.config['SCANS'].mkdir(parents=True, exist_ok=True)
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='device-job')
+    lock = threading.Lock()
+    jobs = {}
+    config_file = state / 'config.json'
+    if not config_file.exists():
+        atomic_json(config_file, {'password': None})
+
+    manifest_file = state / 'scans-index.json'
+    manifest_lock = threading.Lock()
+    guest_store = GuestStore(state/'guest-sessions.json')
+    policy_cache = {'guest_ttl_seconds':86400, 'checked':0}
+    policy_lock = threading.Lock()
+
+    def config():
+        return json.loads(config_file.read_text())
+
+    def manifest():
+        return json.loads(manifest_file.read_text()) if manifest_file.exists() else {}
+
+    def privileged():
+        return bool(session.get('admin_token') and session.get('admin_until', 0) > time.time())
+
+    def archived():
+        return bool(session.get('authenticated') or privileged())
+
+    def allowed_file(name):
+        return archived() or manifest().get(name, {}).get('owner') == session['sid']
+
+    def policy():
+        with policy_lock:
+            if time.monotonic() - policy_cache['checked'] > 5:
+                try:
+                    result = app.config['ADMIN_CALL']('policy')
+                    policy_cache['guest_ttl_seconds'] = int(result.get('guest_ttl_seconds', 86400))
+                except (OSError, RuntimeError):
+                    pass
+                policy_cache['checked'] = time.monotonic()
+            return policy_cache['guest_ttl_seconds']
+
+    @app.before_request
+    def protect():
+        session.permanent = True
+        session.setdefault('device', secrets.token_urlsafe(24))
+        record = guest_store.resolve(session['device'], policy(),
+                    request.headers.get('X-Real-IP', request.remote_addr or ''), request.user_agent.string,
+                    seed=session.get('sid'), role='root' if privileged() else 'user' if session.get('authenticated') else 'guest')
+        session['sid'] = record['id']
+        if request.method != 'GET':
+            origin = request.headers.get('Origin')
+            if origin and urlsplit(origin).netloc != request.host:
+                abort(403, 'Origin mismatch')
+            token = request.headers.get('X-CSRF-Token', '')
+            if not token or not secrets.compare_digest(token, session.get('csrf', '')):
+                abort(403, 'CSRF token missing')
+        admin = {'/api/root/password', '/api/reset', '/api/reboot', '/api/update', '/api/ipp'}
+        if (request.path in admin or (request.path.startswith('/api/admin/') and request.path != '/api/admin/login')) and not privileged():
+            abort(403, 'Для этого действия войдите как root')
+        if request.path in {'/api/password', '/api/root/setup'} and not archived():
+            abort(401, 'Войдите как printserver')
+
+    @app.errorhandler(Exception)
+    def error(exc):
+        from werkzeug.exceptions import HTTPException
+        if isinstance(exc, HTTPException):
+            return jsonify(error=exc.description), exc.code
+        LOG.exception('Request failed')
+        return jsonify(error=str(exc)), 400
+
+    @app.after_request
+    def private_results(response):
+        if request.path.startswith('/api/'):
+            response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
+    @app.get('/')
+    def index():
+        return app.send_static_file('index.html')
+
+    @app.get('/health')
+    def health():
+        return jsonify(ready=True)
+
+    @app.get('/api/bootstrap')
+    def bootstrap():
+        session.setdefault('csrf', secrets.token_urlsafe(32))
+        if privileged():
+            try:
+                app.config['ADMIN_CALL']('check', token=session['admin_token'])
+            except (OSError, RuntimeError):
+                session.pop('admin_token', None)
+                session.pop('admin_until', None)
+        try:
+            admin_state = app.config['ADMIN_CALL']('state')
+        except (OSError, RuntimeError):
+            admin_state = {'root_setup_required': False, 'admin_available': False}
+        return jsonify(setup=not bool(config()['password']), authenticated=bool(session.get('authenticated')),
+                       admin=privileged(), username='printserver', archive=archived(),
+                       csrf=session['csrf'], guest_session=session['sid'],
+                       device_name=guest_store.devices[session['device']]['name'],
+                       guest_ttl_seconds=policy(), account_ready=bool(config().get('account_synced')), **admin_state)
+
+    def password(field='password', minimum=6):
+        result = (request.get_json() or {}).get(field, '')
+        if not isinstance(result, str) or not minimum <= len(result) <= 128 or any(ord(c) < 32 or ord(c) == 127 for c in result):
+            abort(400, f'Пароль должен содержать от {minimum} до 128 символов')
+        return result
+
+    @app.post('/api/setup')
+    def setup():
+        if not lock.acquire(False):
+            abort(409)
+        try:
+            cfg = config()
+            if cfg['password']:
+                abort(409, 'Первичная настройка уже выполнена')
+            new_password = password()
+            app.config['ADMIN_CALL']('user_password', password=new_password)
+            cfg.update(password=generate_password_hash(new_password, method='pbkdf2:sha256:260000'), account_synced=True)
+            atomic_json(config_file, cfg)
+        finally:
+            lock.release()
+        session['authenticated'] = True
+        session['csrf'] = secrets.token_urlsafe(32)
+        return jsonify(csrf=session['csrf'])
+
+    @app.post('/api/login')
+    def login():
+        supplied = (request.get_json() or {}).get('password', '')
+        cfg = config()
+        if not isinstance(supplied, str) or len(supplied) > 128 or not cfg['password'] or not check_password_hash(cfg['password'], supplied):
+            time.sleep(1)
+            abort(401, 'Неверный пароль printserver')
+        # Upgrade existing installations without copying/changing the root password.
+        if not cfg.get('account_synced'):
+            app.config['ADMIN_CALL']('user_password', password=supplied)
+            cfg['account_synced'] = True
+            atomic_json(config_file, cfg)
+        session['authenticated'] = True
+        session['csrf'] = secrets.token_urlsafe(32)
+        return jsonify(csrf=session['csrf'])
+
+    @app.post('/api/password')
+    def change_password():
+        cfg = config()
+        new_password = password()
+        app.config['ADMIN_CALL']('user_password', password=new_password)
+        cfg.update(password=generate_password_hash(new_password, method='pbkdf2:sha256:260000'), account_synced=True)
+        atomic_json(config_file, cfg)
+        return jsonify(ok=True)
+
+    @app.post('/api/admin/login')
+    def admin_login():
+        result = app.config['ADMIN_CALL']('authenticate', password=(request.get_json() or {}).get('password', ''))
+        session['admin_token'] = result['token']
+        session['admin_until'] = time.time() + 900
+        session['csrf'] = secrets.token_urlsafe(32)
+        return jsonify(csrf=session['csrf'])
+
+    @app.post('/api/root/setup')
+    def root_setup():
+        app.config['ADMIN_CALL']('root_setup', password=password(minimum=12))
+        return jsonify(ok=True)
+
+    @app.post('/api/root/password')
+    def root_password():
+        app.config['ADMIN_CALL']('root_password', password=password(minimum=12), token=session['admin_token'])
+        return jsonify(ok=True)
+
+    @app.post('/api/logout')
+    def logout():
+        if session.get('admin_token'):
+            try:
+                app.config['ADMIN_CALL']('logout', token=session['admin_token'])
+            except (OSError, RuntimeError):
+                pass
+        device = session['device']
+        guest_store.end(session['sid'])
+        session.clear()
+        session['device'] = device
+        session.permanent = True
+        return jsonify(ok=True)
+
+    @app.post('/api/device/name')
+    def device_name():
+        guest_store.rename(session['device'], (request.get_json() or {}).get('name'))
+        return jsonify(ok=True)
+
+    @app.get('/api/admin/guests')
+    def guests():
+        return jsonify(guest_ttl_seconds=policy(), sessions=guest_store.listing(policy()))
+
+    @app.post('/api/admin/settings')
+    def guest_settings():
+        data = request.get_json() or {}
+        result = app.config['ADMIN_CALL']('set_policy', token=session['admin_token'], guest_ttl_seconds=data.get('guest_ttl_seconds'))
+        policy_cache.update(guest_ttl_seconds=result['guest_ttl_seconds'], checked=time.monotonic())
+        return jsonify(result)
+
+    @app.post('/api/admin/guests/<session_id>/end')
+    def end_guest(session_id):
+        # Verify the root capability at the broker too, not only the UI cookie.
+        app.config['ADMIN_CALL']('check', token=session['admin_token'])
+        if not guest_store.end(session_id):
+            abort(404, 'Сеанс уже завершён')
+        return jsonify(ok=True)
+
+    def submit(kind, action, already_locked=False):
+        if not already_locked and not lock.acquire(False):
+            abort(409, 'Дождитесь завершения текущего задания')
+        fd = os.open(state / 'device.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            lock.release()
+            abort(409, 'Устройство занято')
+        job_id = uuid.uuid4().hex
+        owner = session['sid']
+        job = {'id': job_id, 'kind': kind, 'status': 'running'}
+        # Bound in-memory history even on a continuously used device.
+        while len(jobs) >= 100:
+            del jobs[next(iter(jobs))]
+        jobs[job_id] = (owner, job)
+        def run():
+            try:
+                job.update(action())
+                job['status'] = 'done'
+            except Exception as exc:
+                LOG.exception('%s failed', kind)
+                job.update(status='error', error=str(exc))
+            finally:
+                os.close(fd)
+                lock.release()
+        executor.submit(run)
+        return jsonify(job), 202
+
+    @app.get('/api/status')
+    def status():
+        usage = shutil.disk_usage(app.config['SCANS'])
+        release = Path('/etc/printserver-release')
+        return jsonify(free=usage.free, total=usage.total, busy=lock.locked(),
+                       version=release.read_text().strip() if release.exists() else 'development')
+
+    @app.get('/api/capabilities')
+    def capabilities():
+        return jsonify(app.config['SCANNER'].capabilities())
+
+    @app.post('/api/scan')
+    def scan():
+        data = request.get_json()
+        caps = app.config['SCANNER'].capabilities()
+        index = int(data['profile'])
+        if index < 0 or index >= len(caps['profiles']):
+            abort(400, 'Неизвестный профиль')
+        profile = caps['profiles'][index]
+        preview = data.get('preview') is True
+        x, y = preview_resolution(profile) if preview else (int(data['x']), int(data['y']))
+        mode, fmt = data['mode'], data['format']
+        if preview:
+            fmt = next((f for f in ['image/jpeg', 'image/png', 'application/pdf'] if f in profile['formats']), fmt)
+        xml = settings(profile, x, y, mode, fmt, preview)
+        name = time.strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8] + ('-preview' if preview else '') + FORMATS[fmt]
+        owner = session['sid']
+        def action():
+            total = app.config['SCANNER'].scan(xml, app.config['SCANS'] / name)
+            with manifest_lock:
+                index = manifest()
+                index[name] = {'owner': owner, 'preview': preview, 'created': time.time()}
+                atomic_json(manifest_file, index)
+            return {'file': name, 'bytes': total, 'preview': preview}
+        return submit('scan', action)
+
+    @app.get('/api/jobs/<job_id>')
+    def job_status(job_id):
+        if job_id not in jobs:
+            abort(404, 'Задание не найдено; служба могла перезапуститься')
+        owner, job = jobs[job_id]
+        if not archived() and owner != session['sid']:
+            abort(404)
+        return jsonify(job)
+
+    @app.get('/api/scans')
+    def scans():
+        files = [p for p in app.config['SCANS'].iterdir() if p.is_file() and not p.is_symlink() and p.suffix in FORMATS.values() and allowed_file(p.name)]
+        return jsonify([{'name': p.name, 'bytes': p.stat().st_size, 'preview': '-preview.' in p.name} for p in sorted(files, reverse=True)])
+
+    def scan_file(name):
+        if Path(name).name != name or Path(name).suffix not in FORMATS.values():
+            abort(404)
+        file = app.config['SCANS'] / name
+        if not file.is_file() or file.is_symlink() or not allowed_file(name):
+            abort(404)
+        return file
+
+    @app.get('/api/scans/<name>')
+    def download(name):
+        return send_file(scan_file(name), as_attachment=request.args.get('inline') != '1', download_name=name)
+
+    @app.delete('/api/scans/<name>')
+    def delete(name):
+        scan_file(name).unlink()
+        with manifest_lock:
+            index = manifest()
+            index.pop(name, None)
+            atomic_json(manifest_file, index)
+        return jsonify(ok=True)
+
+    @app.get('/api/printer')
+    def printer():
+        attrs = app.config['PRINTER'].capabilities()
+        return jsonify(model=attrs.get('printer-make-and-model', ['Принтер'])[0],
+                       formats=attrs.get('document-format-supported', []),
+                       accepting=attrs.get('printer-is-accepting-jobs', [False])[0],
+                       reasons=attrs.get('printer-state-reasons', []), options=Printer.options(attrs))
+
+    @app.post('/api/print')
+    def print_document():
+        if request.mimetype != 'application/pdf':
+            abort(400, 'Выберите PDF-файл')
+        try:
+            print_options = {'copies':int(request.args.get('copies', '1')),
+                             'quality':int(request.args['quality']) if request.args.get('quality') else None,
+                             'color_mode':request.args.get('color') or None,
+                             'sides':request.args.get('sides') or None}
+        except ValueError:
+            abort(400, 'Неверные параметры печати')
+        if not 1 <= print_options['copies'] <= 999:
+            abort(400, 'Количество копий: от 1 до 999')
+        length = request.content_length
+        if not length or length > min(128 * 1024**2, shutil.disk_usage(state).free - 64 * 1024**2):
+            abort(400, 'Не указан размер PDF или недостаточно места')
+        if not lock.acquire(False):
+            abort(409, 'Устройство занято')
+        file = state / ('print-' + uuid.uuid4().hex + '.pdf')
+        uploaded = False
+        try:
+            with file.open('xb') as stream:
+                count = 0
+                while chunk := request.stream.read(65536):
+                    count += len(chunk)
+                    if count > length:
+                        abort(400, 'Неверный размер PDF')
+                    stream.write(chunk)
+            if count != length:
+                abort(400, 'Загрузка PDF прервана')
+            with file.open('rb') as stream:
+                if stream.read(5) != b'%PDF-':
+                    abort(400, 'Файл не является PDF')
+            uploaded = True
+        finally:
+            if not uploaded:
+                file.unlink(missing_ok=True)
+                lock.release()
+        title = unquote(request.headers.get('X-Filename', 'document.pdf'))[:128]
+        def action():
+            try:
+                return app.config['PRINTER'].print_pdf(file, title, **print_options)
+            finally:
+                file.unlink(missing_ok=True)
+        return submit('print', action, already_locked=True)
+
+    @app.post('/api/ipp')
+    def raw_ipp():
+        data = request.get_json()
+        payload = bytes.fromhex(data.get('hex', ''))
+        if not 8 <= len(payload) <= 1024 * 1024:
+            abort(400, 'Ожидается бинарный IPP-запрос в HEX, от 8 байт до 1 МиБ')
+        def action():
+            conn, response = app.config['SCANNER'].request('POST', '/ipp/print', payload, {'Content-Type': 'application/ipp'})
+            try:
+                reply = response.read(1024 * 1024 + 1)
+                if len(reply) > 1024 * 1024:
+                    raise ValueError('Ответ IPP превышает 1 МиБ')
+                return {'http_status': response.status, 'hex': reply.hex()}
+            finally:
+                conn.close()
+        return submit('ipp', action)
+
+    @app.post('/api/reset')
+    def reset():
+        if request.get_json().get('confirmation') != 'ERASE':
+            abort(400, 'Введите ERASE для удаления настроек и всех сканов')
+        token = session['admin_token']
+        def action():
+            time.sleep(2)
+            app.config['ADMIN_CALL']('reset', token=token)
+            return {'reboot': True}
+        return submit('reset', action)
+
+    @app.post('/api/reboot')
+    def reboot():
+        token = session['admin_token']
+        def action():
+            time.sleep(2)
+            app.config['ADMIN_CALL']('reboot', token=token)
+            return {'reboot': True}
+        return submit('reboot', action)
+
+    @app.post('/api/update')
+    def update():
+        # Spool to SD, never to RAM. Acquire the device lock before upload.
+        length = request.content_length
+        if not length or length > shutil.disk_usage(state).free - 64 * 1024**2:
+            abort(400, 'Не указан размер обновления или недостаточно места в userdata')
+        if not lock.acquire(False):
+            abort(409, 'Устройство занято')
+        file = state / 'update.raucb'
+        uploaded = False
+        try:
+            count = 0
+            with file.open('wb') as stream:
+                while True:
+                    chunk = request.stream.read(65536)
+                    if not chunk:
+                        break
+                    count += len(chunk)
+                    if count > length:
+                        abort(400, 'Неверный размер обновления')
+                    stream.write(chunk)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if count != length:
+                abort(400, 'Загрузка обновления прервана')
+            uploaded = True
+        except BaseException:
+            file.unlink(missing_ok=True)
+            raise
+        finally:
+            if not uploaded:
+                lock.release()
+        token = session['admin_token']
+        def action():
+            try:
+                return app.config['ADMIN_CALL']('update', token=token)
+            finally:
+                file.unlink(missing_ok=True)
+        return submit('update', action, already_locked=True)
+
+    return app
+
+
+app = create_app()

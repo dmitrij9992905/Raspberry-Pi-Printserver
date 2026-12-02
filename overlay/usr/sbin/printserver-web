@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+export PYTHONHOME=/oem/usr
+export PYTHONPATH=/oem/app
+export LD_LIBRARY_PATH=/oem/lib:/oem/usr/lib
+export PYTHONDONTWRITEBYTECODE=1
+mkdir -p /userdata/var/cache/printserver /userdata/var/lib/printserver
+exec /oem/usr/bin/python3 -m gunicorn --bind 127.0.0.1:8000 \
+    --workers 1 --threads 4 --worker-class gthread --timeout 90 \
+    --worker-tmp-dir /run/printserver --access-logfile - --error-logfile - app:app

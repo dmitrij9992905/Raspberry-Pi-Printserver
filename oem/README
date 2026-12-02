@@ -1,0 +1,2 @@
+Slot-specific OEM files. Defaults are shipped by the signed A/B update.
+User settings and scans live in /userdata.

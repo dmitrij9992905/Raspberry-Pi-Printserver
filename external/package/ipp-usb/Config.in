@@ -1,0 +1,10 @@
+config BR2_PACKAGE_IPP_USB
+    bool "ipp-usb"
+    depends on BR2_PACKAGE_HOST_GO_TARGET_CGO_LINKING_SUPPORTS
+    select BR2_PACKAGE_HOST_GO
+    select BR2_PACKAGE_LIBUSB
+    select BR2_PACKAGE_AVAHI
+    select BR2_PACKAGE_AVAHI_DAEMON
+    select BR2_PACKAGE_DBUS
+    help
+      IPP-over-USB print, eSCL scan and printer web interface sharing.

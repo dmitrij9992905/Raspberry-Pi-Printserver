@@ -1,0 +1,19 @@
+Repair invalid UTF-8 in IPP names produced by Android clients.
+Document data remains unchanged and is streamed.
+
+--- a/http.go
++++ b/http.go
+@@ -177,6 +177,13 @@
+ 		}
+ 	}
+ 
++	// Some Android clients truncate job-name inside a UTF-8 character.
++	// Repair text attributes without loading or changing document bytes.
++	if err := normalizeIPPText(r); err != nil {
++		proxy.httpError(session, w, r, http.StatusBadRequest, err)
++		return
++	}
++
+ 	// Send request and obtain response status and header
+ 	resp, err := proxy.transport.RoundTripWithSession(session, r)
+ 	if err != nil {

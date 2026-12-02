@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+# Run exclusively from initramfs, with NO partition of this disk mounted.
+disk=${1:?disk required}
+[ "$disk" = /dev/mmcblk0 ] || [ "${PRINTSERVER_STORAGE_TEST:-}" = 1 ] || exit 1
+if [ "${PRINTSERVER_STORAGE_TEST:-}" != 1 ]; then
+    ! grep -q "^${disk}p" /proc/mounts || { echo "disk mounted" >&2; exit 1; }
+    sectors=$(cat /sys/class/block/mmcblk0/size)
+    start=$(cat /sys/class/block/mmcblk0p10/start)
+    size=$(cat /sys/class/block/mmcblk0p10/size)
+    end=$((start + size))
+    [ "$end" -le "$sectors" ] || { echo "Card is smaller than the partition table" >&2; exit 1; }
+    # Already occupies the card (allow the alignment tail).
+    [ $((sectors - end)) -ge 2048 ] || exit 0
+fi
+# No marker: a power loss between partition growth and resize2fs is retried.
+# Use --no-reread because initramfs refreshes the table explicitly below.
+printf ', +\n' | sfdisk --no-reread --no-tell-kernel -N 4 "$disk"
+if [ -b "$disk" ]; then blockdev --rereadpt "$disk"; fi
+printf ', +\n' | sfdisk --no-reread --no-tell-kernel -N 10 "$disk"
+if [ -b "$disk" ]; then blockdev --rereadpt "$disk"; fi

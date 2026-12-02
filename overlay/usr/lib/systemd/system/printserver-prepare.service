@@ -1,0 +1,8 @@
+[Unit]
+Description=Prepare application accounts and persistent directories
+RequiresMountsFor=/oem /userdata
+Before=printserver-admin.service printserver-web.service printserver-smb.service ipp-usb.service nginx.service
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/printserver-admin prepare
+RemainAfterExit=yes

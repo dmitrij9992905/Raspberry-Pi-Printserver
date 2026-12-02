@@ -1,0 +1,10 @@
+[Unit]
+Description=Confirm A/B slot after the system services pass checks
+After=nginx.service printserver-smb.service printserver-web.service ipp-usb.service
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/printserver-health
+TimeoutStartSec=120
+Restart=no
+[Install]
+WantedBy=multi-user.target
