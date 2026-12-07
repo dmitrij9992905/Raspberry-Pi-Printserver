@@ -26,11 +26,27 @@ slot_ready() {
     cmp -s /etc/printserver-release /boot/release &&
     services_ready && wget -T 5 -q -O /dev/null http://127.0.0.1/health
 }
+rauc_installing() {
+    operation=$(busctl --timeout=2s get-property de.pengutronix.rauc / \
+        de.pengutronix.rauc.Installer Operation 2>/dev/null) || return 1
+    [ "$operation" = 's "installing"' ]
+}
+
 started=$(now)
 ready_since=0
 previous_invocation=''
 report waiting 60
-while [ "$(($(now) - started))" -lt 300 ]; do
+while :; do
+    # The appliance can be repaired through RAUC while the current slot is unhealthy.
+    if rauc_installing; then
+        started=$(now)
+        ready_since=0
+        previous_invocation=''
+        report waiting 60
+        sleep 3
+        continue
+    fi
+    [ "$(($(now) - started))" -lt 300 ] || break
     if slot_ready; then
         # Fixed service names intentionally expand to separate arguments.
         # shellcheck disable=SC2086

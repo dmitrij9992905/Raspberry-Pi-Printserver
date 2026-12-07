@@ -61,3 +61,23 @@ def test_boot_requires_persisted_attempt_counter(tmp_path):
     out = run_boot_policy(tmp_path, save_ok='no')
     assert 'SAVE ' in out
     assert 'LOAD ' not in out
+
+
+def test_rauc_preserves_only_the_running_slot_before_install(tmp_path):
+    import os
+    import subprocess
+
+    helper = tmp_path / 'fw_setenv'
+    helper.write_text('#!/bin/sh\nprintf "%s\\n" "$*"\nexit "${SAVE_STATUS:-0}"\n')
+    helper.chmod(0o755)
+    hook = ROOT / 'overlay/usr/sbin/printserver-rauc-pre-install'
+    env = {**os.environ, 'PATH': str(tmp_path) + ':' + os.environ['PATH']}
+    for slot in ('A', 'B'):
+        result = subprocess.run([hook], env={**env, 'RAUC_CURRENT_BOOTNAME': slot},
+                                capture_output=True, text=True, check=True)
+        assert result.stdout == f'BOOT_{slot}_LEFT 3\n'
+
+    for slot, save_status in (('', '0'), ('invalid', '0'), ('B', '1')):
+        result = subprocess.run([hook], env={**env, 'RAUC_CURRENT_BOOTNAME': slot,
+                                           'SAVE_STATUS': save_status}, capture_output=True)
+        assert result.returncode != 0

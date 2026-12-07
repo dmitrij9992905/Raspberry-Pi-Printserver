@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+# Preserve the running slot as the rollback target before RAUC writes the other slot.
+case "${RAUC_CURRENT_BOOTNAME:-}" in
+    A|B) fw_setenv "BOOT_${RAUC_CURRENT_BOOTNAME}_LEFT" 3 ;;
+    *) echo "Cannot preserve rollback slot: unknown current boot slot" >&2; exit 1 ;;
+esac

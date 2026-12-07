@@ -5,6 +5,9 @@ import logging
 import os
 import secrets
 import shutil
+import stat
+import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -15,6 +18,7 @@ from urllib.parse import urlsplit, unquote
 
 from flask import Flask, abort, jsonify, request, send_file, session, render_template, redirect
 from werkzeug.security import check_password_hash, generate_password_hash
+from scan_documents import merge_pdf, thumbnail
 from scanner import Scanner, FORMATS, preview_resolution, settings
 from printing import Printer
 from admin_client import admin_call
@@ -44,6 +48,21 @@ def create_app(state=None):
     except FileExistsError:
         pass
     app = Flask(__name__, static_folder='static')
+    english = json.loads((Path(app.static_folder) / 'en.json').read_text(encoding='utf-8'))
+
+    @app.context_processor
+    def interface_language():
+        preference = request.cookies.get('printserver_lang', 'auto')
+        if preference not in {'ru', 'en'}:
+            preference = 'auto'
+        language = preference
+        if preference == 'auto':
+            preferred = next((tag for tag, quality in request.accept_languages if tag != '*' and quality), '')
+            language = 'ru' if preferred.lower().split('-')[0] == 'ru' else 'en'
+        translations = english if language == 'en' else {}
+        return dict(language=language, language_preference=preference,
+                    translations=translations, t=lambda text: translations.get(text, text))
+
     app.secret_key = secret_file.read_bytes()
     app.config.update(PERMANENT_SESSION_LIFETIME=timedelta(days=3650), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Strict', MAX_CONTENT_LENGTH=3 * 1024**3)
     app.config['STATE'] = state
@@ -55,6 +74,8 @@ def create_app(state=None):
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='device-job')
     lock = threading.Lock()
     jobs = {}
+    pdf_downloads = {}
+    thumbnail_lock = threading.Lock()
     config_file = state / 'config.json'
     if not config_file.exists():
         atomic_json(config_file, {'password': None})
@@ -133,7 +154,7 @@ def create_app(state=None):
 
     @app.after_request
     def private_results(response):
-        if request.path.startswith(('/api/', '/admin')):
+        if request.path.startswith(('/api/', '/admin')) or request.endpoint == 'page':
             response.headers['Cache-Control'] = 'private, no-store'
         return response
 
@@ -324,7 +345,8 @@ def create_app(state=None):
         job = {'id': job_id, 'kind': kind, 'status': 'running'}
         # Bound in-memory history even on a continuously used device.
         while len(jobs) >= 100:
-            del jobs[next(iter(jobs))]
+            _, old_job = jobs.pop(next(iter(jobs)))
+            pdf_downloads.pop(old_job.get('download'), None)
         jobs[job_id] = (owner, job)
         def run():
             try:
@@ -384,22 +406,105 @@ def create_app(state=None):
             abort(404)
         return jsonify(job)
 
+    def scan_entries(all_sessions):
+        owner = session['sid']
+        result = []
+        with manifest_lock:
+            index = manifest()
+            present = set()
+            for path in app.config['SCANS'].iterdir():
+                if path.suffix not in FORMATS.values():
+                    continue
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                present.add(path.name)
+                entry = index.get(path.name, {})
+                if all_sessions or entry.get('owner') == owner:
+                    result.append({'name': path.name, 'bytes': info.st_size, 'modified': info.st_mtime,
+                                   'created': entry.get('created', info.st_mtime), 'type': path.suffix[1:].upper(),
+                                   'preview': entry.get('preview', '-preview.' in path.name)})
+            missing = index.keys() - present
+            if missing:
+                for name in missing:
+                    del index[name]
+                atomic_json(manifest_file, index)
+        return sorted(result, key=lambda entry: entry['created'], reverse=True)
+
     @app.get('/api/scans')
     def scans():
-        files = [p for p in app.config['SCANS'].iterdir() if p.is_file() and not p.is_symlink() and p.suffix in FORMATS.values() and allowed_file(p.name)]
-        return jsonify([{'name': p.name, 'bytes': p.stat().st_size, 'preview': '-preview.' in p.name} for p in sorted(files, reverse=True)])
+        return jsonify(scan_entries(archived() and request.args.get('scope') != 'session'))
+
+    @app.post('/api/admin/scans/pdf')
+    @app.post('/api/scans/pdf')
+    def scans_pdf():
+        data = request.get_json()
+        names = data.get('files') if isinstance(data, dict) else None
+        save = data.get('save') if isinstance(data, dict) else None
+        if not isinstance(names, list) or not 1 <= len(names) <= 100 or type(save) is not bool:
+            abort(400, 'Выберите от 1 до 100 сканов и способ получения PDF')
+        if any(not isinstance(name, str) for name in names) or len(set(names)) != len(names):
+            abort(400, 'Некорректный выбор сканов')
+        paths = [scan_file(name) for name in names]
+        owner = session['sid']
+        token = uuid.uuid4().hex
+        name = time.strftime('scans-%Y%m%d-%H%M%S-') + token[:8] + '.pdf'
+
+        def action():
+            folder = app.config['SCANS']
+            with tempfile.TemporaryDirectory(dir=folder if save else None) as work:
+                output = Path(work) / name
+                try:
+                    merge_pdf(paths, output)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                    raise RuntimeError('Не удалось собрать PDF из выбранных сканов') from error
+                if save:
+                    destination = folder / name
+                    with manifest_lock:
+                        index = manifest()
+                        index[name] = {'owner': owner, 'preview': False, 'created': time.time()}
+                        output.replace(destination)
+                        try:
+                            atomic_json(manifest_file, index)
+                        except OSError:
+                            destination.unlink(missing_ok=True)
+                            raise
+                    return {'file': name}
+                # Limit retained output on the device. Open downloads finish even after eviction.
+                if len(pdf_downloads) >= 4:
+                    pdf_downloads.pop(next(iter(pdf_downloads)))
+                # The open file stays available after the temporary directory is removed.
+                pdf_downloads[token] = (owner, name, output.open('rb'))
+                return {'download': token}
+
+        return submit('pdf', action)
+
+    @app.get('/api/scans/pdf/<token>')
+    def download_pdf(token):
+        result = pdf_downloads.get(token)
+        if not result or result[0] != session['sid']:
+            abort(404)
+        _, name, stream = result
+        return send_file(f'/proc/self/fd/{stream.fileno()}', mimetype='application/pdf',
+                         as_attachment=True, download_name=name, conditional=False)
+
+    @app.get('/api/scans/<name>/thumbnail')
+    def scan_thumbnail(name):
+        path = scan_file(name)
+        try:
+            with thumbnail_lock:
+                image, mime = thumbnail(path)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            abort(422)
+        return send_file(image, mimetype=mime)
 
     @app.get('/api/admin/scans')
     def admin_scans():
-        index = manifest()
-        result = []
-        for path in app.config['SCANS'].iterdir():
-            if path.is_file() and not path.is_symlink() and path.suffix in FORMATS.values():
-                info = path.stat()
-                result.append({'name':path.name, 'bytes':info.st_size, 'modified':info.st_mtime,
-                               'created':index.get(path.name, {}).get('created', info.st_mtime),
-                               'type':path.suffix[1:].upper(), 'preview':'-preview.' in path.name})
-        return jsonify(files=sorted(result, key=lambda p:p['created'], reverse=True), count=len(result))
+        files = scan_entries(True)
+        return jsonify(files=files, count=len(files))
 
     @app.get('/api/admin/scans/<name>')
     def admin_download(name):

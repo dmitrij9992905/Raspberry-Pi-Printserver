@@ -25,5 +25,11 @@ for order in (root/'lib/modules').glob('*/modules.order'):
         assert index.is_file() and '.ko.xz:' in index.read_text(), 'depmod did not index compressed modules'
 assert (root/'oem/app/app.py').is_file()
 assert (root/'oem/usr/bin/python3').exists()
+site_packages = root / 'oem/usr/lib'
+for pattern in ('python*/encodings/__init__.py', 'python*/site-packages/flask/__init__.py',
+                'python*/site-packages/gunicorn/__init__.py', 'python*/site-packages/PIL/Image.py',
+                'python*/site-packages/PIL/_imaging.*.so'):
+    assert any(site_packages.glob(pattern)), f'Missing OEM Python runtime component: {pattern}'
+assert (root/'oem/app/static/en.json').is_file(), 'Missing English interface catalog'
 assert not (root/'usr/bin/python3').exists(), 'Python runtime must be in OEM'
 print('Verified: OS services resolve their ELF dependencies independently of OEM Python')

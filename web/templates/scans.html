@@ -1,1 +1,7 @@
-{% extends 'base.html' %}{% block content %}<section id="archive"><div class="sectionhead"><h2 id="archiveTitle">Сканы этого сеанса</h2><button id="refreshFiles" class="quiet">Обновить</button></div><p id="space"></p><div id="files"></div><details><summary>Весь архив через Samba</summary><p><code>\\pi-printserver.local\scans</code></p><p>Пользователь: <code>printserver</code>, рабочая группа: <code>WORKGROUP</code>. Используйте пароль обычного пользователя, заданный в учётных записях. Вход root в эту шару не предусмотрен. Архив доступен только для чтения.</p></details></section>{% endblock %}
+{% extends 'base.html' %}{% block content %}<section id="archive"><div class="sectionhead"><h2 id="archiveTitle">{{ t("Сканы этого сеанса") }}</h2><button id="refreshFiles" class="quiet">{{ t("Обновить") }}</button></div><p id="space"></p><div id="files">
+<label id="scanScopeField" hidden>{{ t("Область просмотра") }}<select id="scanScope"><option value="session">{{ t("Текущий сеанс") }}</option><option value="archive">{{ t("Весь архив") }}</option></select></label>
+{% include "scan-explorer-tools.html" %}
+{% include "scan-pdf-builder.html" %}
+<p id="explorerCount" class="hint"></p>
+{% include "scan-explorer-results.html" %}
+</div><details><summary>{{ t("Весь архив через Samba") }}</summary><p><code>\\pi-printserver.local\scans</code></p><p>{{ t("Пользователь:") }} <code>printserver</code>{{ t(", рабочая группа:") }} <code>WORKGROUP</code>{{ t(". Используйте пароль обычного пользователя, заданный в учётных записях. Вход root в эту шару не предусмотрен. Архив доступен только для чтения.") }}</p></details></section>{% endblock %}

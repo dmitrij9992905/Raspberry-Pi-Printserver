@@ -1,11 +1,12 @@
 [Unit]
 Description=Confirm A/B slot after the system services pass checks
-After=nginx.service printserver-admin.service printserver-smb.service printserver-web.service ipp-usb.service avahi-daemon.service dropbear.service
+After=rauc.service nginx.service printserver-admin.service printserver-smb.service printserver-web.service ipp-usb.service avahi-daemon.service dropbear.service
 OnFailure=reboot.target
 [Service]
 Type=oneshot
 ExecStart=/usr/sbin/printserver-health
-TimeoutStartSec=360
+# The script enforces the boot deadline, with a pause during RAUC installs.
+TimeoutStartSec=infinity
 SuccessExitStatus=143 SIGTERM
 Restart=no
 [Install]

@@ -229,3 +229,95 @@ def test_upload_reservation_progress_and_background_start(web):
     assert anon.get('/api/update/status').status_code==403
     assert anon.get('/api/update/status',headers=tracking).status_code==200
     assert anon.get('/api/update/status',headers={**tracking,'X-Update-Token':'wrong-receipt-'+'r'*32}).status_code!=200
+
+
+def test_pdf_build_uses_selection_order_and_keeps_guest_files_private(web, monkeypatch):
+    from PIL import Image
+
+    app, admin, _ = web
+    guest, other = app.test_client(), app.test_client()
+    session = guest.get('/api/bootstrap').json
+    headers = {'X-CSRF-Token': session['csrf']}
+    names = ['first.png', 'second.png']
+    folder = app.config['SCANS']
+    for name in names:
+        Image.new('RGB', (480, 320), 'white').save(folder / name)
+    index = {name: {'owner': session['guest_session'], 'created': i}
+             for i, name in enumerate(names)}
+    from app import atomic_json
+    atomic_json(app.config['STATE'] / 'scans-index.json', index)
+
+    preview = guest.get('/api/scans/first.png/thumbnail')
+    assert preview.status_code == 200 and preview.mimetype == 'image/jpeg'
+    assert other.get('/api/scans/first.png/thumbnail').status_code == 404
+    assert admin.get('/api/scans?scope=session').json == []
+    assert len(admin.get('/api/scans').json) == 2
+
+    pdf = b'%PDF-1.7\n'
+    def merge(sources, output):
+        assert [source.name for source in sources] == names
+        output.write_bytes(pdf)
+    monkeypatch.setattr('app.merge_pdf', merge)
+
+    def build(save):
+        response = guest.post('/api/scans/pdf', headers=headers, json={'files': names, 'save': save})
+        assert response.status_code == 202
+        for _ in range(100):
+            job = guest.get('/api/jobs/' + response.json['id']).json
+            if job['status'] != 'running':
+                assert job['status'] == 'done', job
+                return job
+            time.sleep(.01)
+        pytest.fail('PDF job did not finish')
+
+    other_headers = {'X-CSRF-Token': other.get('/api/bootstrap').json['csrf']}
+    forbidden = other.post('/api/scans/pdf', headers=other_headers, json={'files': names, 'save': False})
+    assert forbidden.status_code == 404
+
+    download = '/api/scans/pdf/' + build(False)['download']
+    with guest.get(download) as response:
+        assert response.data == pdf
+        assert response.headers['Content-Disposition'].startswith('attachment;')
+    assert other.get(download).status_code == 404
+    assert len(guest.get('/api/scans').json) == 2
+
+    saved = build(True)['file']
+    assert guest.get('/api/scans/' + saved).data == pdf
+    assert other.get('/api/scans/' + saved).status_code == 404
+    assert len(guest.get('/api/scans').json) == 3
+
+
+def test_admin_pdf_can_include_legacy_scans_and_archive_prunes_missing_records(web, monkeypatch):
+    import json
+    from app import atomic_json
+
+    app, client, headers = web
+    folder = app.config['SCANS']
+    manifest_path = app.config['STATE'] / 'scans-index.json'
+    (folder / 'legacy.pdf').write_bytes(b'%PDF-1.7\n')
+    (folder / 'owned.pdf').write_bytes(b'%PDF-1.7\n')
+    owned = {'created': 1, 'owner': 'other-session'}
+    atomic_json(manifest_path, {'removed.pdf': owned, 'owned.pdf': owned})
+
+    payload = {'files': ['legacy.pdf', 'owned.pdf'], 'save': True}
+    assert client.post('/api/admin/scans/pdf', json=payload, headers=headers).status_code == 403
+    login = client.post('/api/admin/login', headers=headers, json={'password': 'separate-root-password'})
+    headers = {'X-CSRF-Token': login.json['csrf']}
+    archive = client.get('/api/admin/scans').json
+    assert {file['name'] for file in archive['files']} == {'legacy.pdf', 'owned.pdf'}
+    assert json.loads(manifest_path.read_text()) == {'owned.pdf': owned}
+
+    def merge(sources, output):
+        assert [path.name for path in sources] == payload['files']
+        output.write_bytes(b'%PDF-1.7\n')
+    monkeypatch.setattr('app.merge_pdf', merge)
+
+    response = client.post('/api/admin/scans/pdf', json=payload, headers=headers)
+    assert response.status_code == 202
+    for _ in range(100):
+        job = client.get('/api/jobs/' + response.json['id']).json
+        if job['status'] != 'running':
+            break
+        time.sleep(.01)
+    assert job['status'] == 'done', job
+    assert job['file'] in {file['name'] for file in client.get('/api/admin/scans').json['files']}
