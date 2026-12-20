@@ -6,6 +6,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from scan_documents import validate_document
 
 SCAN = 'http://schemas.hp.com/imaging/escl/2011/05/03'
 PWG = 'http://www.pwg.org/schemas/2010/12/sm'
@@ -176,6 +177,7 @@ class Scanner:
                     if response.status == 503 and time.monotonic() < deadline:
                         response.read(4096)
                     elif response.status == 200:
+                        expected = response.length
                         total = 0
                         with partial.open('xb') as output:
                             while True:
@@ -195,6 +197,12 @@ class Scanner:
                             os.fsync(output.fileno())
                         if not total:
                             raise RuntimeError('Сканер вернул пустой документ')
+                        if expected is not None and total != expected:
+                            raise RuntimeError(f'Передача скана оборвана: получено {total} из {expected} байт')
+                        try:
+                            validate_document(partial, destination.suffix)
+                        except (OSError, ValueError, SyntaxError) as error:
+                            raise RuntimeError(f'Скан повреждён или передан не полностью: {error}') from error
                         partial.replace(destination)
                         return total
                     else:

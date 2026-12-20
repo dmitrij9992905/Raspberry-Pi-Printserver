@@ -1,9 +1,15 @@
 import http.server
+import io
 import threading
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 import pytest
 from scanner import Scanner, parse_capabilities, settings, valid_resolution
+from PIL import Image
+
+_jpeg = io.BytesIO()
+Image.new('RGB', (32, 32), 'white').save(_jpeg, 'JPEG')
+JPEG = _jpeg.getvalue()
 
 CAPS = b'''<scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
 <pwg:MakeAndModel>HP LaserJet M28-M31</pwg:MakeAndModel><scan:Platen><scan:PlatenInputCaps>
@@ -39,7 +45,7 @@ def test_ranges_support_independent_axes():
 
 
 @contextmanager
-def device(fail=False, document=b'\xff\xd8\xffjpeg-test-image', cap_fail_once=False):
+def device(fail=False, document=JPEG, cap_fail_once=False, short_response=False):
     class Handler(http.server.BaseHTTPRequestHandler):
         active = None
         deleted = 0
@@ -48,7 +54,11 @@ def device(fail=False, document=b'\xff\xd8\xffjpeg-test-image', cap_fail_once=Fa
         def log_message(self, *_): pass
         def respond(self, code, body=b'', headers=None):
             self.send_response(code)
-            self.send_header('Content-Length', str(len(body)))
+            truncated = short_response and self.path.endswith('/NextDocument')
+            self.send_header('Content-Length', str(len(body) + (100 if truncated else 0)))
+            if truncated:
+                self.send_header('Connection', 'close')
+                self.close_connection = True
             for k,v in (headers or {}).items(): self.send_header(k,v)
             self.end_headers(); self.wfile.write(body)
         def canonical_host(self):
@@ -100,7 +110,7 @@ def test_three_consecutive_scans_release_device_jobs(tmp_path):
         for number in range(3):
             destination=tmp_path/f'{number}.jpg'
             scanner.scan(b'<settings/>',destination,max_bytes=1000)
-            assert destination.read_bytes()==b'\xff\xd8\xffjpeg-test-image'
+            assert destination.read_bytes()==JPEG
             assert handler.active is None
         assert handler.deleted == 3
 
@@ -129,3 +139,18 @@ def test_rejects_scanner_job_path_injection():
     scanner=Scanner()
     for path in ['/admin', '/eSCL/ScanJobs/../admin', 'file:///eSCL/ScanJobs/1', '/eSCL/ScanJobs/1?x=1']:
         with pytest.raises(ValueError): scanner.job_path(path)
+
+
+def test_short_http_response_is_not_published_even_if_jpeg_is_complete(tmp_path):
+    with device(short_response=True) as (scanner, handler):
+        with pytest.raises(RuntimeError, match='Передача скана оборвана'):
+            scanner.scan(b'<settings/>', tmp_path / 'short.jpg')
+        assert not list(tmp_path.iterdir()) and handler.deleted == 1
+
+
+@pytest.mark.parametrize('document', [JPEG[:-2], b'\xff\xd8\xffinvalid\xff\xd9'])
+def test_incomplete_or_invalid_jpeg_is_not_published(tmp_path, document):
+    with device(document=document) as (scanner, handler):
+        with pytest.raises(RuntimeError, match='Скан повреждён'):
+            scanner.scan(b'<settings/>', tmp_path / 'broken.jpg')
+        assert not list(tmp_path.iterdir()) and handler.deleted == 1

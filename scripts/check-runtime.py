@@ -31,5 +31,12 @@ for pattern in ('python*/encodings/__init__.py', 'python*/site-packages/flask/__
                 'python*/site-packages/PIL/_imaging.*.so'):
     assert any(site_packages.glob(pattern)), f'Missing OEM Python runtime component: {pattern}'
 assert (root/'oem/app/static/en.json').is_file(), 'Missing English interface catalog'
+project = Path(__file__).resolve().parents[1]
+sources = list((project/'web').glob('*.py'))
+for folder in ('static', 'templates'):
+    sources.extend(path for path in (project/'web'/folder).rglob('*') if path.is_file())
+for source in sources:
+    staged = root/'oem/app'/source.relative_to(project/'web')
+    assert staged.is_file() and staged.read_bytes() == source.read_bytes(), f'Outdated OEM application file: {staged}; rebuild the images'
 assert not (root/'usr/bin/python3').exists(), 'Python runtime must be in OEM'
 print('Verified: OS services resolve their ELF dependencies independently of OEM Python')

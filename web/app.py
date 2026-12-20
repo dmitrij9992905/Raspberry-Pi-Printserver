@@ -18,12 +18,14 @@ from urllib.parse import urlsplit, unquote
 
 from flask import Flask, abort, jsonify, request, send_file, session, render_template, redirect
 from werkzeug.security import check_password_hash, generate_password_hash
-from scan_documents import merge_pdf, thumbnail
+from scan_documents import merge_pdf
 from scanner import Scanner, FORMATS, preview_resolution, settings
 from printing import Printer
 from admin_client import admin_call
 from guests import GuestStore
 from updates import boot_id, boot_status
+from system_metrics import SystemMetrics
+from scan_previews import PreviewCache
 
 LOG = logging.getLogger(__name__)
 
@@ -75,7 +77,9 @@ def create_app(state=None):
     lock = threading.Lock()
     jobs = {}
     pdf_downloads = {}
-    thumbnail_lock = threading.Lock()
+    preview_cache = PreviewCache(state / 'scan-previews')
+    app.extensions['scan_previews'] = preview_cache
+    resource_metrics = SystemMetrics()
     config_file = state / 'config.json'
     if not config_file.exists():
         atomic_json(config_file, {'password': None})
@@ -156,6 +160,8 @@ def create_app(state=None):
     def private_results(response):
         if request.path.startswith(('/api/', '/admin')) or request.endpoint == 'page':
             response.headers['Cache-Control'] = 'private, no-store'
+        if request.endpoint in {'scan_thumbnail', 'scan_page'} and response.status_code in {200, 304}:
+            response.headers['Cache-Control'] = 'private, no-cache'
         return response
 
     @app.get('/')
@@ -355,6 +361,8 @@ def create_app(state=None):
             except Exception as exc:
                 LOG.exception('%s failed', kind)
                 job.update(status='error', error=str(exc))
+                if exc.__cause__:
+                    job['details'] = str(exc.__cause__)
             finally:
                 os.close(fd)
                 lock.release()
@@ -367,6 +375,10 @@ def create_app(state=None):
         release = Path('/etc/printserver-release')
         return jsonify(free=usage.free, total=usage.total, busy=lock.locked(),
                        version=release.read_text().strip() if release.exists() else 'development')
+
+    @app.get('/api/admin/metrics')
+    def admin_metrics():
+        return jsonify(resource_metrics.sample())
 
     @app.get('/api/capabilities')
     def capabilities():
@@ -394,6 +406,7 @@ def create_app(state=None):
                 index = manifest()
                 index[name] = {'owner': owner, 'preview': preview, 'created': time.time()}
                 atomic_json(manifest_file, index)
+            preview_cache.request(app.config['SCANS'] / name, 'thumbnail')
             return {'file': name, 'bytes': total, 'preview': preview}
         return submit('scan', action)
 
@@ -455,7 +468,7 @@ def create_app(state=None):
 
         def action():
             folder = app.config['SCANS']
-            with tempfile.TemporaryDirectory(dir=folder if save else None) as work:
+            with tempfile.TemporaryDirectory(dir=folder) as work:
                 output = Path(work) / name
                 try:
                     merge_pdf(paths, output)
@@ -491,15 +504,35 @@ def create_app(state=None):
         return send_file(f'/proc/self/fd/{stream.fileno()}', mimetype='application/pdf',
                          as_attachment=True, download_name=name, conditional=False)
 
+    def preview_asset(name, kind, page=1):
+        source = scan_file(name)
+        try:
+            asset = preview_cache.request(source, kind, page)
+        except (OSError, ValueError, RuntimeError) as error:
+            return jsonify(error='Не удалось создать превью', details=str(error)), 422
+        if asset is None:
+            response = jsonify(pending=True)
+            response.status_code = 202
+            response.headers['Retry-After'] = '1'
+            return response
+        if kind == 'info':
+            return jsonify(json.loads(asset.read_text()))
+        return send_file(asset, mimetype='image/jpeg', conditional=True)
+
+    @app.get('/api/admin/scans/<name>/thumbnail')
     @app.get('/api/scans/<name>/thumbnail')
     def scan_thumbnail(name):
-        path = scan_file(name)
-        try:
-            with thumbnail_lock:
-                image, mime = thumbnail(path)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            abort(422)
-        return send_file(image, mimetype=mime)
+        return preview_asset(name, 'thumbnail')
+
+    @app.get('/api/scans/<name>/document')
+    @app.get('/api/admin/scans/<name>/document')
+    def scan_document(name):
+        return preview_asset(name, 'info')
+
+    @app.get('/api/scans/<name>/pages/<int:page>')
+    @app.get('/api/admin/scans/<name>/pages/<int:page>')
+    def scan_page(name, page):
+        return preview_asset(name, 'page', page)
 
     @app.get('/api/admin/scans')
     def admin_scans():
@@ -528,7 +561,9 @@ def create_app(state=None):
 
     @app.delete('/api/scans/<name>')
     def delete(name):
-        scan_file(name).unlink()
+        source = scan_file(name)
+        preview_cache.discard(source)
+        source.unlink()
         with manifest_lock:
             index = manifest()
             index.pop(name, None)

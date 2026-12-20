@@ -5,7 +5,7 @@ mkdir -p "${HOME}/.cache" sources dl output keys
 ./scripts/fetch-buildroot.sh
 br="$PWD/sources/buildroot-2025.02.20"
 # RAUC_VERSION is also a Buildroot package variable. Use a distinct name in build hooks.
-export PRINTSERVER_RELEASE=${RAUC_VERSION:-1.3.4}
+export PRINTSERVER_RELEASE=${RAUC_VERSION:-1.3.6}
 args=(-C "$br" O="$PWD/output" BR2_EXTERNAL="$PWD/external")
 case ${1:-build} in
     configure) make "${args[@]}" pi_printserver_defconfig ;;

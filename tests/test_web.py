@@ -82,6 +82,15 @@ def wait_job(client, job):
     raise AssertionError('Job did not finish')
 
 
+def wait_preview(client, url, **kwargs):
+    for _ in range(500):
+        response = client.get(url, **kwargs)
+        if response.status_code != 202:
+            return response
+        time.sleep(.01)
+    raise AssertionError('Preview did not finish')
+
+
 def guest(app):
     client = app.test_client()
     return client, {'X-CSRF-Token': client.get('/api/bootstrap').json['csrf']}
@@ -247,7 +256,7 @@ def test_pdf_build_uses_selection_order_and_keeps_guest_files_private(web, monke
     from app import atomic_json
     atomic_json(app.config['STATE'] / 'scans-index.json', index)
 
-    preview = guest.get('/api/scans/first.png/thumbnail')
+    preview = wait_preview(guest, '/api/scans/first.png/thumbnail')
     assert preview.status_code == 200 and preview.mimetype == 'image/jpeg'
     assert other.get('/api/scans/first.png/thumbnail').status_code == 404
     assert admin.get('/api/scans?scope=session').json == []

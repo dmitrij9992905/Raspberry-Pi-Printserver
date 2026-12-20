@@ -11,8 +11,21 @@
 .explorer.icons .file-glyph.has-preview{width:100%;height:140px}
 .explorer.rows .file-glyph,.file-cell .file-glyph{width:52px;height:60px;flex-shrink:0;font-size:12px}
 .file-cell{display:flex;align-items:center;gap:10px;min-width:145px}
-.pdf-checkbox{display:inline-flex;align-items:center;gap:5px;margin:0;white-space:nowrap}
+.pdf-checkbox{display:inline-flex;flex-direction:row;align-items:center;gap:5px;margin:0;white-space:nowrap}
 .pdf-checkbox input{width:auto;margin:0}
+.file-transfer,.file-manage{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.explorer.table .file-actions,.explorer.table .file-transfer,.explorer.table .file-manage{flex-direction:column;align-items:flex-start;gap:8px;min-width:0}
+.explorer.icons .file-actions{border-top:1px solid #d6dfdb;padding-top:10px;display:flex;flex-direction:column;align-items:stretch}
+.explorer.icons .file-info{min-width:0;width:100%}
+.explorer.icons .file-manage{border-top:1px solid #d6dfdb;padding-top:10px;gap:6px}
+.explorer.icons .file-transfer{gap:8px;justify-content:space-between}
+.explorer.icons .file-manage button{flex:1;padding:5px 8px}
+.notification-item p,.toast span,#viewerContent,#jobState{white-space:pre-wrap}
+.toast span{max-height:200px;overflow:auto}
+.metrics meter{width:100%;height:14px;accent-color:var(--accent)}
+.viewer-file-nav{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:12px;margin:12px 0}
+.viewer-file-nav button:last-child{justify-self:end}
+.viewer-file-nav span{font-size:13px;color:#62756e}
 #pdfBuilder{margin:16px 0}
 #pdfSelection{overflow-wrap:anywhere}
 .language-picker{display:flex;align-items:center;gap:6px;margin:0;color:inherit;font-size:13px}

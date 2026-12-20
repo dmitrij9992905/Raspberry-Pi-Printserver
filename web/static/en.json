@@ -337,5 +337,21 @@
   "Дождитесь завершения обновления": "Wait for the update to finish",
   "Планшет": "Flatbed",
   "Автоподатчик": "Document feeder",
-  "Оттенки серого": "Grayscale"
+  "Оттенки серого": "Grayscale",
+  "Загрузка страницы…": "Loading page…",
+  "Открыть оригинал": "Open original",
+  "Не удалось открыть документ": "Could not open document",
+  "Не удалось открыть страницу": "Could not open page",
+  "Загрузка процессора": "CPU usage",
+  "Использование ОЗУ": "Memory usage",
+  "Сбор данных…": "Collecting data…",
+  "Недоступно": "Unavailable",
+  "Использовано {used} из {total}": "Using {used} of {total}",
+  "← Предыдущий скан": "← Previous scan",
+  "Следующий скан →": "Next scan →",
+  "← Предыдущая страница": "← Previous page",
+  "Следующая страница →": "Next page →",
+  "Не удалось создать превью": "Could not create preview",
+  "Не удалось обновить показатели": "Could not refresh resource usage",
+  "Обновляется каждые 5 секунд": "Refreshes every 5 seconds"
 }

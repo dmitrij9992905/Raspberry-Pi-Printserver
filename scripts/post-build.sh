@@ -17,7 +17,11 @@ done
 install -D -m 0644 "$cert" "$target/etc/rauc/ca.cert.pem"
 mkdir -p "$target/oem" "$target/userdata" "$target/boot" "$target/credentials" "$target/run" "$target/root" "$target/home"
 cp -a "$project/oem/." "$target/oem/"
-printf '%s\n' "${PRINTSERVER_RELEASE:-1.3.4}" > "$target/etc/printserver-release"
+# Buildroot does not rebuild a local package when only its sources change.
+# Always refresh the web application before constructing OEM/update images.
+mkdir -p "$target/oem/app"
+cp -a "$project/web/"*.py "$project/web/static" "$project/web/templates" "$target/oem/app/"
+printf '%s\n' "${PRINTSERVER_RELEASE:-1.3.6}" > "$target/etc/printserver-release"
 cp "$target/etc/printserver-release" "$target/oem/release"
 /bin/date -u +%s > "$target/etc/printserver-build-epoch"
 # Kernel, DTB and initramfs are packaged in separate boot_a/boot_b images.

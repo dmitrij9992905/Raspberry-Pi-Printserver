@@ -15,6 +15,51 @@ const text=(id,value)=>{if($(id))$(id).textContent=value;};
 const show=(id,visible)=>{if($(id))$(id).hidden=!visible;};
 const read=(storage,key,fallback)=>{try{return JSON.parse(storage.getItem(key))??fallback;}catch(_){return fallback;}};
 const write=(storage,key,value)=>{try{storage.setItem(key,JSON.stringify(value));}catch(_){}};
+const pageLoads=new AbortController();
+let leavingPage=false;
+const aborted=error=>error?.name==='AbortError'||leavingPage;
+function linkedController(parent=pageLoads.signal){
+ const controller=new AbortController();const abort=()=>controller.abort();
+ if(parent.aborted)abort();else parent.addEventListener('abort',abort,{once:true});
+ controller.signal.addEventListener('abort',()=>parent.removeEventListener('abort',abort),{once:true});
+ return controller;
+}
+function cancelPageLoads(){leavingPage=true;pageLoads.abort();}
+window.addEventListener('pagehide',cancelPageLoads);
+window.addEventListener('pageshow',event=>{if(event.persisted&&leavingPage)location.reload();});
+document.addEventListener('click',event=>{
+ const link=event.target.closest('a[href]');
+ if(!link||event.defaultPrevented||event.button!==0||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||link.hasAttribute('download')||link.target==='_blank')return;
+ const target=new URL(link.href,location.href);
+ if(target.origin===location.origin&&(target.pathname!==location.pathname||target.search!==location.search))cancelPageLoads();
+});
+function pause(ms,signal){return new Promise((resolve,reject)=>{
+ if(signal.aborted){reject(new DOMException('Aborted','AbortError'));return;}
+ const abort=()=>{clearTimeout(timer);reject(new DOMException('Aborted','AbortError'));};
+ const timer=setTimeout(()=>{signal.removeEventListener('abort',abort);resolve();},ms);
+ signal.addEventListener('abort',abort,{once:true});
+});}
+const previewQueue=[];
+let activePreviews=0;
+function pumpPreviews(){
+ while(activePreviews<2&&previewQueue.length){
+  const task=previewQueue.shift();
+  if(task.signal.aborted){task.reject(new DOMException('Aborted','AbortError'));continue;}
+  activePreviews++;
+  (async()=>{
+   try{while(true){
+    const response=await fetch(task.url,{signal:task.signal,cache:'no-cache'});
+    if(response.status===202){await pause(700,task.signal);continue;}
+    if(!response.ok){const error=await response.json();throw Error(t(error.error)+(error.details?'\n'+error.details:''));}
+    const result=task.json?await response.json():await response.blob();
+    task.resolve(result);break;
+   }}catch(error){task.reject(error);}finally{activePreviews--;pumpPreviews();}
+  })();
+ }
+}
+function previewRequest(url,signal,{json=false,priority=false}={}){
+ return new Promise((resolve,reject)=>{const task={url,signal,json,resolve,reject};if(priority)previewQueue.unshift(task);else previewQueue.push(task);pumpPreviews();});
+}
 let csrf='',state={},profiles=[],scannerModel='',guestSession='',monitoring=false;
 let notifications=read(localStorage,'printserver-notifications-v1',[]);
 if(!Array.isArray(notifications))notifications=[];
@@ -35,11 +80,11 @@ on('notificationsRead','click',()=>{notifications.forEach(n=>n.read=true);saveNo
 document.addEventListener('keydown',e=>{if(e.key==='Escape')$('notificationsClose').click();});renderNotifications();
 async function api(path,options={}){
  const headers={'X-CSRF-Token':csrf,...options.headers};if(options.json!==undefined){headers['Content-Type']='application/json';options.body=JSON.stringify(options.json);delete options.json;}
- const response=await fetch(path,{...options,headers,cache:'no-store'});let data;try{data=await response.json();}catch(_){throw Error(t('Устройство временно недоступно'));}
- if(!response.ok){const error=Error(t(data.error||response.statusText));error.status=response.status;if(response.status===403&&path.startsWith('/api/admin/')&&page.startsWith('admin-')&&page!=='admin-login'&&!uploadXHR)location.reload();throw error;}
+ const response=await fetch(path,{signal:pageLoads.signal,...options,headers,cache:'no-store'});let data;try{data=await response.json();}catch(error){if(aborted(error))throw error;throw Error(t('Устройство временно недоступно'));}
+ if(!response.ok){const error=Error(t(data.error||response.statusText)+(data.details?'\n'+data.details:''));error.status=response.status;if(response.status===403&&path.startsWith('/api/admin/')&&page.startsWith('admin-')&&page!=='admin-login'&&!uploadXHR)location.reload();throw error;}
  return data;
 }
-const safe=action=>async e=>{e?.preventDefault();try{await action(e);}catch(error){message(error.message,true);}};
+const safe=action=>async e=>{e?.preventDefault();try{await action(e);}catch(error){if(!aborted(error))message(error.message,true);}};
 function options(id,values,label=x=>x){$(id).replaceChildren(...values.map(value=>{const option=document.createElement('option');option.value=String(value);option.textContent=label(value);return option;}));}
 const bytes=value=>value<1024**2?(value/1024).toFixed(1)+t(' КиБ'):(value/1024**2).toFixed(1)+t(' МиБ');
 const date=value=>new Date(value*1000).toLocaleString(locale);
@@ -65,11 +110,15 @@ async function loadScanner(){
 }
 on('profile','change',profileChanged);on('resolution','change',()=>{show('customResolution',$('resolution').value==='custom');rememberScan();});for(const id of ['mode','format','dpiX','dpiY'])on(id,'change',rememberScan);on('refresh','click',safe(loadScanner));
 function scanResult(file){
- if(!$('preview'))return;const url='/api/scans/'+encodeURIComponent(file);$('download').href=url;$('download').download=file;text('download',t('Скачать ')+file);show('download',true);$('preview').replaceChildren();const element=document.createElement(file.endsWith('.pdf')?'iframe':'img');element.src=url+(file.endsWith('.tif')?'/thumbnail':'?inline=1');element.title=file.includes('-preview.')?t('Предпросмотр'):t('Полный скан');element.alt=t('Скан');if(/\.(jpg|png|pdf|tif)$/.test(file))$('preview').append(element);else text('preview',t('Файл готов. Скачайте его для просмотра.'));
+ if(!$('preview'))return;const url='/api/scans/'+encodeURIComponent(file);$('download').href=url;$('download').download=file;text('download',t('Скачать ')+file);show('download',true);$('preview').replaceChildren();
+ const open=document.createElement('button');open.type='button';open.className='quiet';open.textContent=t('Открыть');open.onclick=()=>viewScan({name:file});
+ const img=document.createElement('img');img.alt=t('Скан');
+ previewRequest(url+'/pages/1',pageLoads.signal,{priority:true}).then(blob=>{const object=URL.createObjectURL(blob);img.onload=()=>URL.revokeObjectURL(object);img.src=object;}).catch(error=>{if(!aborted(error)){img.remove();message(error.message,true);}});
+ $('preview').append(open,img);
 }
 async function monitor(job){
  if(monitoring)return;monitoring=true;write(sessionStorage,'printserver-job-v2',{id:job.id,kind:job.kind,owner:guestSession});show('taskPanel',true);$('taskLink').href=job.kind==='pdf'?(adminExplorer?'/admin/scans':'/scans'):job.kind==='scan'?'/scan':'/print';$('taskLink').removeAttribute('download');text('taskLink',t('Открыть задание'));text('jobState',job.kind==='pdf'?t('Сборка PDF…'):job.kind==='scan'?t('Сканирование…'):job.kind==='print'?t('Подготовка и печать…'):t('Выполнение задания…'));
- try{while(job.status==='running'){await new Promise(r=>setTimeout(r,1500));job=await api('/api/jobs/'+job.id);}sessionStorage.removeItem('printserver-job-v2');if(job.status==='error')throw Error(t(job.error));text('jobState',job.kind==='scan'?t('Скан готов'):job.kind==='print'?t('МФУ приняло задание печати'):t('Задание выполнено'));if(job.kind==='pdf'){
+ try{while(job.status==='running'){await new Promise(r=>setTimeout(r,1500));job=await api('/api/jobs/'+job.id);}sessionStorage.removeItem('printserver-job-v2');if(job.status==='error')throw Error(t(job.error)+(job.details?'\n'+job.details:''));text('jobState',job.kind==='scan'?t('Скан готов'):job.kind==='print'?t('МФУ приняло задание печати'):t('Задание выполнено'));if(job.kind==='pdf'){
   if(job.file){
    text('jobState',t('PDF сохранён на принт-сервере'));
    if($('explorer'))await loadExplorer();
@@ -81,7 +130,7 @@ async function monitor(job){
    $('taskLink').click();
   }
  }else if(job.file){scanResult(job.file);message(job.preview?t('Предпросмотр готов к скачиванию'):t('Полный файл скана готов к скачиванию'));}if(job.hex!==undefined)text('ippResponse',`HTTP ${job.http_status}\n${job.hex}`);return job;}
- catch(error){sessionStorage.removeItem('printserver-job-v2');text('jobState',t('Ошибка задания: ')+error.message);throw error;}finally{monitoring=false;}
+ catch(error){if(!aborted(error)){sessionStorage.removeItem('printserver-job-v2');text('jobState',t('Ошибка задания: ')+error.message);}throw error;}finally{monitoring=false;}
 }
 async function scan(preview){
  const p=profiles[Number($('profile').value)];if(!p)throw Error(t('Сначала найдите сканер'));rememberScan();const [x,y]=$('resolution').value==='custom'?[Number($('dpiX').value),Number($('dpiY').value)]:$('resolution').value.split('x').map(Number);$('scanButton').disabled=true;$('previewButton').disabled=true;
@@ -99,14 +148,66 @@ async function loadPrinter(){
 on('printRefresh','click',safe(loadPrinter));
 on('printForm','submit',safe(async()=>{const file=$('printFile').files[0];if(!file)return;const params=new URLSearchParams({copies:$('printCopies').value});for(const [key,id] of [['quality','printQuality'],['color','printColor'],['sides','printSides']])if($(id).value)params.set(key,$(id).value);$('printSubmit').disabled=true;try{await monitor(await api('/api/print?'+params,{method:'POST',headers:{'Content-Type':'application/pdf','X-Filename':encodeURIComponent(file.name)},body:file}));message(t('МФУ приняло задание печати'));}finally{await loadPrinter();}}));
 if($('printerLink'))$('printerLink').href='http://'+(location.hostname.includes(':')?'['+location.hostname+']':location.hostname)+':60000/';
-function viewScan(file,admin=false){
- const url=(admin?'/api/admin/scans/':'/api/scans/')+encodeURIComponent(file.name);text('viewerTitle',file.name);$('viewerContent').replaceChildren();$('viewerDownload').href=url;$('viewerDownload').download=file.name;
- if(/\.(jpg|png)$/.test(file.name)){const img=document.createElement('img');img.src=url+'?inline=1';img.alt=file.name;$('viewerContent').append(img);}else if(file.name.endsWith('.pdf')){const frame=document.createElement('iframe');frame.src=url+'?inline=1';frame.title=file.name;$('viewerContent').append(frame);}else if(file.name.endsWith('.tif')){
- const img=document.createElement('img');img.src='/api/scans/'+encodeURIComponent(file.name)+'/thumbnail';img.alt=file.name;$('viewerContent').append(img);
- }else text('viewerContent',t('Этот формат можно скачать и открыть отдельной программой.'));$('scanViewer').showModal();
+let viewerDocument=null,viewerRequest=0,viewerObjectURL='',viewerController=linkedController(),viewerPageController=null;
+let viewerOrder=[],viewerFiles=[],viewerIndex=0,viewerAdmin=false;
+function clearViewer(){
+ if(viewerObjectURL)URL.revokeObjectURL(viewerObjectURL);
+ viewerObjectURL='';$('viewerContent').replaceChildren();
 }
-on('viewerClose','click',()=>$('scanViewer').close());on('scanViewer','close',()=>$('viewerContent').replaceChildren());
-function fileActions(file,admin,refresh){const box=document.createElement('div');box.className='file-actions';const open=document.createElement('button');open.type='button';open.className='quiet';open.textContent=t('Открыть');open.onclick=()=>viewScan(file,admin);const download=document.createElement('a');download.href=(admin?'/api/admin/scans/':'/api/scans/')+encodeURIComponent(file.name);download.download=file.name;download.textContent=t('Скачать');const remove=document.createElement('button');remove.type='button';remove.className='quiet';remove.textContent=t('Удалить');remove.onclick=safe(async()=>{if(confirm(t('Удалить ')+file.name+'?')){await api(download.getAttribute('href'),{method:'DELETE'});await refresh();}});box.append(open,download,remove);return box;}
+async function showViewerPage(page){
+ const doc=viewerDocument;if(!doc||page<1||page>doc.pages)return;
+ viewerPageController?.abort();viewerPageController=linkedController(viewerController.signal);
+ const signal=viewerPageController.signal;
+ doc.page=page;const request=++viewerRequest;
+ clearViewer();text('viewerContent',t('Загрузка страницы…'));
+ $('viewerPrev').disabled=true;$('viewerNext').disabled=true;
+ text('viewerPage',`${page} / ${doc.pages}`);
+ try{
+  const blob=await previewRequest(doc.url+'/pages/'+page,signal,{priority:true});if(request!==viewerRequest)return;
+  viewerObjectURL=URL.createObjectURL(blob);
+  const img=document.createElement('img');img.src=viewerObjectURL;img.alt=doc.name;
+  img.onerror=()=>{if(request===viewerRequest){const error=t('Не удалось открыть страницу');text('viewerContent',error);message(error,true);}};
+  $('viewerContent').replaceChildren(img);
+ }catch(error){if(request===viewerRequest&&!aborted(error)){text('viewerContent',error.message);message(error.message,true);}}
+ finally{if(request===viewerRequest){$('viewerPrev').disabled=page===1;$('viewerNext').disabled=page>=doc.pages;}}
+}
+async function viewScan(file,admin=false){
+ viewerController.abort();viewerController=linkedController();
+ const signal=viewerController.signal;
+ viewerFiles=viewerOrder.some(item=>item.name===file.name)?viewerOrder:[file];
+ viewerIndex=viewerFiles.findIndex(item=>item.name===file.name);viewerAdmin=admin;
+ $('viewerFilePrev').disabled=viewerIndex<=0;$('viewerFileNext').disabled=viewerIndex>=viewerFiles.length-1;
+ text('viewerFilePosition',`${viewerIndex+1} / ${viewerFiles.length}`);
+ show('viewerFileNav',viewerFiles.length>1);
+ const url=(admin?'/api/admin/scans/':'/api/scans/')+encodeURIComponent(file.name);
+ const request=++viewerRequest;viewerDocument=null;clearViewer();
+ text('viewerTitle',file.name);text('viewerContent',t('Загрузка страницы…'));
+ $('viewerDownload').href=url;$('viewerDownload').download=file.name;
+ $('viewerOriginal').href=url+'?inline=1';show('viewerPager',false);
+ if(!$('scanViewer').open)$('scanViewer').showModal();
+ try{
+  const info=await previewRequest(url+'/document',signal,{json:true,priority:true});if(request!==viewerRequest)return;
+  viewerDocument={url,name:file.name,pages:info.pages,page:1};
+  show('viewerPager',info.pages>1);await showViewerPage(1);
+ }catch(error){if(request===viewerRequest&&!aborted(error)){text('viewerContent',error.message);message(error.message,true);}}
+}
+function adjacentScan(step){const file=viewerFiles[viewerIndex+step];if(file)viewScan(file,viewerAdmin);}
+on('viewerFilePrev','click',()=>adjacentScan(-1));
+on('viewerFileNext','click',()=>adjacentScan(1));
+document.addEventListener('keydown',event=>{if(!$('scanViewer').open||['INPUT','SELECT','TEXTAREA'].includes(event.target.tagName))return;if(event.key==='ArrowLeft'){event.preventDefault();adjacentScan(-1);}if(event.key==='ArrowRight'){event.preventDefault();adjacentScan(1);}});
+on('viewerPrev','click',()=>showViewerPage(viewerDocument.page-1));
+on('viewerNext','click',()=>showViewerPage(viewerDocument.page+1));
+on('viewerClose','click',()=>$('scanViewer').close());
+on('scanViewer','close',()=>{viewerController.abort();++viewerRequest;viewerDocument=null;clearViewer();});
+function fileActions(file,admin,refresh){
+ const box=document.createElement('div');box.className='file-actions';
+ const transfer=document.createElement('div');transfer.className='file-transfer';
+ const manage=document.createElement('div');manage.className='file-manage';
+ const open=document.createElement('button');open.type='button';open.className='quiet';open.textContent=t('Открыть');open.onclick=()=>viewScan(file,admin);
+ const download=document.createElement('a');download.href=(admin?'/api/admin/scans/':'/api/scans/')+encodeURIComponent(file.name);download.download=file.name;download.textContent=t('Скачать');
+ const remove=document.createElement('button');remove.type='button';remove.className='quiet';remove.textContent=t('Удалить');remove.onclick=safe(async()=>{if(confirm(t('Удалить ')+file.name+'?')){await api(download.getAttribute('href'),{method:'DELETE'});await refresh();}});
+ transfer.append(scanCheckbox(file),download);manage.append(open,remove);box.append(transfer,manage);return box;
+}
 let guestRecords=[];
 function renderGuests(){
  const query=($('guestSearch').value||'').trim().toLocaleLowerCase();const found=guestRecords.filter(g=>(g.name+' '+g.address).toLocaleLowerCase().includes(query));text('guestCount',guestRecords.length);text('guestVisible',query?t(' · найдено ')+found.length:'');$('guestSessions').replaceChildren();if(!found.length){text('guestSessions',query?t('По вашему запросу сеансов нет.'):t('Действующих гостевых сеансов пока нет.'));return;}
@@ -118,6 +219,9 @@ const adminExplorer=page==='admin-scans';
 const selectedScans=new Set();
 let pdfBusy=false;
 let explorerFiles=[],explorerPage=0;
+let explorerController=linkedController();
+const thumbnailObjects=new Map();
+pageLoads.signal.addEventListener('abort',()=>{for(const object of thumbnailObjects.values())URL.revokeObjectURL(object);thumbnailObjects.clear();});
 const explorerKey=adminExplorer?'printserver-explorer-view':'printserver-session-view';
 let explorerView=read(localStorage,explorerKey,'rows');
 if(!['rows','icons','table'].includes(explorerView))explorerView='rows';
@@ -129,10 +233,15 @@ function previewButton(file,admin){
  button.setAttribute('aria-label',t('Открыть ')+file.name);
  button.onclick=()=>viewScan(file,admin);
  const img=document.createElement('img');
- img.loading='lazy';
  img.alt='';
  img.onerror=()=>{button.classList.remove('has-preview');button.textContent=file.type;};
- img.src='/api/scans/'+encodeURIComponent(file.name)+'/thumbnail';
+ const url=(admin?'/api/admin/scans/':'/api/scans/')+encodeURIComponent(file.name)+'/thumbnail?v='+encodeURIComponent(file.modified+'-'+file.bytes);
+ if(thumbnailObjects.has(url))img.src=thumbnailObjects.get(url);
+ else previewRequest(url,explorerController.signal).then(blob=>{
+  if(explorerController.signal.aborted||!img.isConnected)return;
+  const object=URL.createObjectURL(blob);thumbnailObjects.set(url,object);img.src=object;
+  if(thumbnailObjects.size>96){const first=thumbnailObjects.keys().next().value;URL.revokeObjectURL(thumbnailObjects.get(first));thumbnailObjects.delete(first);}
+ }).catch(error=>{if(!aborted(error)){button.classList.remove('has-preview');button.textContent=file.type;}});
  button.classList.add('has-preview');
  button.append(img);
  return button;
@@ -170,11 +279,13 @@ function scanCheckbox(file){
 }
 
 function renderExplorer(){
+ explorerController.abort();explorerController=linkedController();
  const query=$('explorerSearch').value.trim().toLocaleLowerCase();
  const found=explorerFiles.filter(file=>file.name.toLocaleLowerCase().includes(query));
  const sort=$('explorerSort').value;
  found.sort((a,b)=>sort==='name'?a.name.localeCompare(b.name,locale,{numeric:true}):
   sort==='size'?b.bytes-a.bytes:sort==='oldest'?a.created-b.created:b.created-a.created);
+ viewerOrder=found.slice();
  const limit=24;
  explorerPage=Math.min(explorerPage,Math.max(0,Math.ceil(found.length/limit)-1));
  const current=found.slice(explorerPage*limit,(explorerPage+1)*limit);
@@ -208,7 +319,6 @@ function renderExplorer(){
   name.onclick=()=>viewScan(file,adminExplorer);
   const type=t(file.preview?'Предпросмотр · ':'Полный скан · ')+file.type;
   const actions=fileActions(file,adminExplorer,loadExplorer);
-  actions.prepend(scanCheckbox(file));
   const preview=previewButton(file,adminExplorer);
   if(body){
    const fileCell=document.createElement('div');
@@ -312,12 +422,24 @@ on('updateForm','submit',safe(async()=>{
 on('updateClear','click',()=>{if(updateTimer)clearTimeout(updateTimer);if(updateTicket)write(sessionStorage,'printserver-update-hidden',updateTicket.id);updateTicket=null;sessionStorage.removeItem('printserver-update-v2');show('updatePanel',false);show('updateMini',false);if($('updateSubmit'))$('updateSubmit').disabled=false;if($('bundle')){$('bundle').disabled=false;$('bundle').value='';}});
 window.addEventListener('beforeunload',event=>{if(uploadXHR){event.preventDefault();event.returnValue='';}});
 async function refreshStatus(){const status=await api('/api/status');text('space',t('Свободно {free} ГиБ из {total} ГиБ').replace('{free}',(status.free/1024**3).toFixed(2)).replace('{total}',(status.total/1024**3).toFixed(2)));text('version',t('Прошивка ')+status.version);return status;}
-async function overview(){const [status,system,guests]=await Promise.all([refreshStatus(),api('/api/system/status'),loadGuests()]);text('overviewVersion',status.version);text('overviewSpace',(status.free/1024**3).toFixed(2)+t(' ГиБ'));text('overviewSessions',guests.active_count);text('overviewValidation',({confirmed:t('Подтверждена'),stabilizing:t('Проверка · ')+system.validation.remaining+t(' сек.'),waiting:t('Ожидание служб'),starting:t('Ожидание проверки'),failed:t('Проверка не пройдена')})[system.validation.state]||'—');}
+async function refreshResources(){
+ const metrics=await api('/api/admin/metrics');
+ const percent=value=>value.toLocaleString(locale,{maximumFractionDigits:1})+'%';
+ text('overviewCpu',metrics.cpu_percent===null?t('Сбор данных…'):percent(metrics.cpu_percent));
+ show('overviewCpuMeter',metrics.cpu_percent!==null);if(metrics.cpu_percent!==null)$('overviewCpuMeter').value=metrics.cpu_percent;
+ text('overviewMemory',metrics.memory?percent(metrics.memory.percent):t('Недоступно'));
+ text('overviewMemoryDetail',metrics.memory?t('Использовано {used} из {total}').replace('{used}',bytes(metrics.memory.used)).replace('{total}',bytes(metrics.memory.total)):'');
+ show('overviewMemoryMeter',!!metrics.memory);if(metrics.memory)$('overviewMemoryMeter').value=metrics.memory.percent;
+ text('overviewResourceState',t('Обновляется каждые 5 секунд'));
+}
+async function overview(){const [status,system,guests]=await Promise.all([refreshStatus(),api('/api/system/status'),loadGuests(),refreshResources()]);text('overviewVersion',status.version);text('overviewSpace',(status.free/1024**3).toFixed(2)+t(' ГиБ'));text('overviewSessions',guests.active_count);text('overviewValidation',({confirmed:t('Подтверждена'),stabilizing:t('Проверка · ')+system.validation.remaining+t(' сек.'),waiting:t('Ожидание служб'),starting:t('Ожидание проверки'),failed:t('Проверка не пройдена')})[system.validation.state]||'—');}
+let resourcesBusy=false;
+setInterval(async()=>{if(leavingPage||page!=='admin-overview'||!state.admin||document.visibilityState!=='visible'||resourcesBusy)return;resourcesBusy=true;try{await refreshResources();}catch(error){if(!aborted(error))text('overviewResourceState',t('Не удалось обновить показатели'));}finally{resourcesBusy=false;}},5000);
 async function boot(){
  state=await api('/api/bootstrap');csrf=state.csrf;guestSession=state.guest_session;if(notificationContext!==guestSession){if(notificationContext){try{localStorage.removeItem('printserver-scan-options-v1:'+notificationContext);}catch(_){}}notifications=[];notificationContext=guestSession;try{localStorage.setItem('printserver-notification-context',guestSession);}catch(_){}saveNotifications();$('toastStack').replaceChildren();}
  text('sessionMode',state.admin?t('Администратор root · доступ ко всему архиву'):state.authenticated?t('printserver · доступ ко всему архиву'):t('Гость этого компьютера · печать и сканирование без пароля · только сканы своего сеанса'));if($('deviceName'))$('deviceName').value=state.device_name||t('Компьютер');show('auth',!state.authenticated&&!state.admin);show('passwordForm',state.archive);show('rootSetupForm',state.archive&&state.root_setup_required);show('adminSetupHint',state.root_setup_required);text('authTitle',state.setup?t('Задать пароль printserver'):t('Вход printserver'));text('authHelp',state.setup?t('Для доступа ко всему архиву, Samba и SSH.'):t('Для Samba и SSH используйте printserver и этот пароль.'));if($('password'))$('password').autocomplete=state.setup?'new-password':'current-password';
  await refreshStatus();if(page==='print')await loadPrinter();if(page==='scan')await loadScanner();if(page==='scans')await loadExplorer();if(page==='admin-sessions')await loadGuests();if(page==='admin-scans')await loadExplorer();if(page==='admin-overview')await overview();await restoreUpdate();
  const pending=read(sessionStorage,'printserver-job-v2',null);if(pending&&!monitoring&&(pending.owner===guestSession||state.archive)){try{const job=await api('/api/jobs/'+pending.id);monitor(job).catch(e=>message(e.message,true));}catch(_){sessionStorage.removeItem('printserver-job-v2');}}
 }
-setInterval(async()=>{if(document.visibilityState!=='visible')return;try{const fresh=await api('/api/bootstrap');csrf=fresh.csrf;if(guestSession&&fresh.guest_session!==guestSession){location.reload();return;}if(page.startsWith('admin-')&&page!=='admin-login'&&!fresh.admin&&!uploadXHR){location.reload();return;}if(page==='admin-sessions'&&fresh.admin)await loadGuests();}catch(_){}},15000);
-boot().catch(error=>{message(error.message,true);if(updateTicket)pollUpdate();});
+setInterval(async()=>{if(leavingPage||document.visibilityState!=='visible')return;try{const fresh=await api('/api/bootstrap');csrf=fresh.csrf;if(guestSession&&fresh.guest_session!==guestSession){location.reload();return;}if(page.startsWith('admin-')&&page!=='admin-login'&&!fresh.admin&&!uploadXHR){location.reload();return;}if(page==='admin-sessions'&&fresh.admin)await loadGuests();}catch(_){}},15000);
+boot().catch(error=>{if(aborted(error))return;message(error.message,true);if(updateTicket)pollUpdate();});
